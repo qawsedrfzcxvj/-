@@ -17,17 +17,25 @@ db.serialize(() => {
     user_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     points INTEGER DEFAULT 0,
-    elo INTEGER DEFAULT 1200
+    elo INTEGER DEFAULT 1200,
+    coins INTEGER DEFAULT 0
   )`);
+  // 既存DBへの後方互換用
+  db.run(`ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 0`, () => {});
+
   db.run(`CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`);
+
   db.run(`CREATE TABLE IF NOT EXISTS board_posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    author_name TEXT NOT NULL DEFAULT 'カードゲーマー',
     body TEXT NOT NULL,
     created_at INTEGER NOT NULL
   )`);
+  // 既存DBへの後方互換用
+  db.run(`ALTER TABLE board_posts ADD COLUMN author_name TEXT NOT NULL DEFAULT 'カードゲーマー'`, () => {});
 });
 
 let gameState = {
@@ -156,6 +164,7 @@ function getEffectivePlayers(rows, deltaMap) {
       user_id: r.user_id,
       display_name: r.display_name,
       elo: Number(r.elo) || 1200,
+      coins: Number(r.coins) || 0,
       base_points: basePoints,
       delta,
       points: basePoints + delta
@@ -168,6 +177,7 @@ function getEffectivePlayers(rows, deltaMap) {
         user_id: userId,
         display_name: userId,
         elo: 1200,
+        coins: 0,
         base_points: 0,
         delta: Number(delta) || 0,
         points: Number(delta) || 0
@@ -184,9 +194,9 @@ function getEffectivePlayers(rows, deltaMap) {
 function broadcastState() {
   checkAndRotateSeason((err, season) => {
     if (err) return console.error(err);
-    db.all(`SELECT user_id, display_name, points, elo FROM players`, [], (qErr, rows) => {
+    db.all(`SELECT user_id, display_name, points, elo, coins FROM players`, [], (qErr, rows) => {
       if (qErr) return console.error(qErr);
-      db.all(`SELECT id, body, created_at FROM board_posts ORDER BY id DESC LIMIT 100`, [], (bErr, posts) => {
+      db.all(`SELECT id, author_name, body, created_at FROM board_posts ORDER BY id DESC LIMIT 100`, [], (bErr, posts) => {
         if (bErr) return console.error(bErr);
         const previewDelta = calculateDeltaMap();
         const { list: players, rateRanking } = getEffectivePlayers(rows || [], previewDelta);
@@ -211,7 +221,7 @@ function finalizeRound(autoFinished = false, callback) {
   isFinalizing = true;
   const deltaMap = calculateDeltaMap();
 
-  db.all(`SELECT user_id, points, elo FROM players`, [], (err, rows) => {
+  db.all(`SELECT user_id, points, elo, coins FROM players`, [], (err, rows) => {
     if (err) {
       isFinalizing = false;
       if (callback) callback();
@@ -221,11 +231,13 @@ function finalizeRound(autoFinished = false, callback) {
     const eloMap = new Map(eloUpdates.map(u => [u.user_id, u.elo]));
 
     db.serialize(() => {
-      const stmt = db.prepare(`UPDATE players SET points = points + ?, elo = ? WHERE user_id = ?`);
+      const stmt = db.prepare(`UPDATE players SET points = points + ?, elo = ?, coins = coins + ? WHERE user_id = ?`);
       for (const r of rows || []) {
-        const delta = deltaMap[r.user_id] ?? 0;
+        const participated = Object.prototype.hasOwnProperty.call(deltaMap, r.user_id);
+        const delta = participated ? (Number(deltaMap[r.user_id]) || 0) : 0;
+        const coinGain = participated ? (delta > 0 ? delta + 500 : 500) : 0;
         const nextElo = eloMap.has(r.user_id) ? eloMap.get(r.user_id) : r.elo;
-        stmt.run(delta, nextElo, r.user_id);
+        stmt.run(delta, nextElo, coinGain, r.user_id);
       }
       stmt.finalize(() => {
         gameState.isActive = false;
@@ -485,7 +497,7 @@ const htmlContent = `<!DOCTYPE html>
         </div>
 
         <div id="playerGameSection" class="hidden">
-          <div class="card quest-wrap">
+          <div id="questCard" class="card quest-wrap">
             <div class="radial-btn-wrap">
               <svg class="radial-svg" viewBox="0 0 152 152">
                 <circle class="radial-track" cx="76" cy="76" r="68"></circle>
@@ -522,6 +534,7 @@ const htmlContent = `<!DOCTYPE html>
           <h2>アカウント</h2>
           <p class="sub">ユーザーID: <strong id="displayUserId"></strong></p>
           <p id="playerRateRow" class="sub">現在のレート: <strong id="displayRate">1200</strong></p>
+          <p id="playerCoinsRow" class="sub">コイン: <strong id="displayCoins">0</strong></p>
           <div id="displayNameSection">
             <label for="displayNameInput">表示ユーザーネーム</label>
             <div class="row">
@@ -536,8 +549,11 @@ const htmlContent = `<!DOCTYPE html>
       <!-- 4. 掲示板 -->
       <div id="tabBoard" class="hidden">
         <div class="card">
-          <h2>匿名掲示板</h2>
-          <textarea id="boardInput" placeholder="匿名で投稿"></textarea>
+          <h2>掲示板</h2>
+          <label for="boardNameInput">名前</label>
+          <input type="text" id="boardNameInput">
+          <label for="boardInput">本文</label>
+          <textarea id="boardInput"></textarea>
           <button onclick="postBoard()">投稿</button>
           <div id="boardList"></div>
         </div>
@@ -555,7 +571,7 @@ const htmlContent = `<!DOCTYPE html>
   <script src="/socket.io/socket.io.js"></script>
   <script>
     const STORAGE_KEY = 'daifugo2_user_id';
-    const HOLD_DURATION_MS = 2000;
+    const HOLD_DURATION_MS = 1000;
     const CIRCLE_CIRCUMFERENCE = 2 * Math.PI * 68;
     const socket = io();
 
@@ -563,6 +579,7 @@ const htmlContent = `<!DOCTYPE html>
     let currentTab = 'ranking';
     let showRateRanking = false;
     let selectedTier = 'top';
+    let hasJoinedCurrentRound = false;
     let latestData = null;
 
     let holdStartTime = null;
@@ -593,16 +610,18 @@ const htmlContent = `<!DOCTYPE html>
       setRadialProgress(ratio);
       if (ratio >= 1) {
         holdCompleted = true;
+        hasJoinedCurrentRound = true;
         stopHold(false);
+        document.getElementById('questCard').classList.add('hidden');
         openPlayerInputForm();
-        setTimeout(() => setRadialProgress(0), 300);
+        setRadialProgress(0);
         return;
       }
       holdRafId = requestAnimationFrame(tickHold);
     }
 
     function startHold(e) {
-      if (!latestData || !latestData.gameState.isActive) return;
+      if (!latestData || !latestData.gameState.isActive || hasJoinedCurrentRound) return;
       e.preventDefault();
       holdCompleted = false;
       holdStartTime = performance.now();
@@ -642,6 +661,7 @@ const htmlContent = `<!DOCTYPE html>
       document.getElementById('playerGameSection').classList.toggle('hidden', isAdmin);
       document.getElementById('displayNameSection').classList.toggle('hidden', isAdmin);
       document.getElementById('playerRateRow').classList.toggle('hidden', isAdmin);
+      document.getElementById('playerCoinsRow').classList.toggle('hidden', isAdmin);
 
       if (!isAdmin) {
         socket.emit('registerPlayer', userId);
@@ -658,6 +678,7 @@ const htmlContent = `<!DOCTYPE html>
 
     function logout() {
       stopHold(true);
+      hasJoinedCurrentRound = false;
       localStorage.removeItem(STORAGE_KEY);
       currentUserId = null;
       document.getElementById('mainView').classList.add('hidden');
@@ -752,11 +773,13 @@ const htmlContent = `<!DOCTYPE html>
     }
 
     function postBoard() {
-      const input = document.getElementById('boardInput');
-      const body = input.value.trim();
+      const nameInput = document.getElementById('boardNameInput');
+      const bodyInput = document.getElementById('boardInput');
+      const authorName = nameInput.value.trim();
+      const body = bodyInput.value.trim();
       if (!body) return;
-      socket.emit('postBoard', body);
-      input.value = '';
+      socket.emit('postBoard', { authorName, body });
+      bodyInput.value = '';
     }
 
     function buildSeasonRankingTable(players, isAdmin) {
@@ -812,7 +835,8 @@ const htmlContent = `<!DOCTYPE html>
       } else {
         document.getElementById('boardList').innerHTML = posts.map(p => {
           const dt = new Date(p.created_at).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-          return \`<div class="post-item"><div class="post-meta">匿名 · \${dt}</div><div class="post-body">\${escapeHtml(p.body)}</div></div>\`;
+          const author = p.author_name && p.author_name.trim() ? p.author_name : 'カードゲーマー';
+          return \`<div class="post-item"><div class="post-meta">\${escapeHtml(author)} · \${dt}</div><div class="post-body">\${escapeHtml(p.body)}</div></div>\`;
         }).join('');
       }
 
@@ -842,19 +866,33 @@ const htmlContent = `<!DOCTYPE html>
       } else if (currentUserId) {
         const me = players.find(p => p.user_id === currentUserId);
         const elo = me ? me.elo : 1200;
+        const coins = me ? (me.coins || 0) : 0;
         document.getElementById('topRatePill').textContent = \`レート \${elo}\`;
         document.getElementById('displayRate').textContent = elo;
+        document.getElementById('displayCoins').textContent = coins;
         const nameInput = document.getElementById('displayNameInput');
         if (me && document.activeElement !== nameInput) nameInput.value = me.display_name;
 
+        const questCard = document.getElementById('questCard');
         const btn = document.getElementById('questCircleBtn');
         if (gameState.isActive) {
-          const doneCount = Object.keys(gameState.inputs).length;
-          btn.textContent = '参加';
-          btn.classList.remove('disabled');
-          document.getElementById('questSubInfo').textContent = \`入力済: \${doneCount}/\${gameState.playerCount}人 / 場のサイコロ: \${gameState.fieldDice}\`;
+          const alreadySubmitted = Boolean(gameState.inputs && gameState.inputs[currentUserId]);
+          if (alreadySubmitted) hasJoinedCurrentRound = true;
+
+          if (hasJoinedCurrentRound) {
+            questCard.classList.add('hidden');
+            document.getElementById('playerInputCard').classList.remove('hidden');
+          } else {
+            questCard.classList.remove('hidden');
+            const doneCount = Object.keys(gameState.inputs).length;
+            btn.textContent = '参加';
+            btn.classList.remove('disabled');
+            document.getElementById('questSubInfo').textContent = \`入力済: \${doneCount}/\${gameState.playerCount}人 / 場のサイコロ: \${gameState.fieldDice}\`;
+          }
         } else {
+          hasJoinedCurrentRound = false;
           stopHold(true);
+          questCard.classList.remove('hidden');
           btn.textContent = 'ゲームが開始していません';
           btn.classList.add('disabled');
           document.getElementById('questSubInfo').textContent = '';
@@ -874,8 +912,9 @@ const htmlContent = `<!DOCTYPE html>
       }
     });
     socket.on('roundEnded', ({ autoFinished }) => {
+      hasJoinedCurrentRound = false;
       if (autoFinished) {
-        alert('全員の入力が完了したため、ラウンドを終了しレートを更新しました。');
+        alert('全員の入力が完了したため、ラウンドを終了しレートとコインを更新しました。');
       }
     });
     socket.on('stateUpdate', data => {
@@ -898,7 +937,7 @@ io.on('connection', socket => {
       getUniqueDisplayName('カードゲーマー', userId, (nameErr, uniqueName) => {
         if (nameErr) return;
         db.run(
-          `INSERT OR IGNORE INTO players (user_id, display_name, points, elo) VALUES (?, ?, 0, 1200)`,
+          `INSERT OR IGNORE INTO players (user_id, display_name, points, elo, coins) VALUES (?, ?, 0, 1200, 0)`,
           [userId, uniqueName],
           () => broadcastState()
         );
@@ -911,7 +950,7 @@ io.on('connection', socket => {
     getUniqueDisplayName(displayName, userId, (nameErr, uniqueName) => {
       if (nameErr) return;
       db.run(
-        `INSERT INTO players (user_id, display_name, points, elo) VALUES (?, ?, 0, 1200)
+        `INSERT INTO players (user_id, display_name, points, elo, coins) VALUES (?, ?, 0, 1200, 0)
          ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name`,
         [userId, uniqueName],
         () => broadcastState()
@@ -929,12 +968,15 @@ io.on('connection', socket => {
     });
   });
 
-  socket.on('postBoard', body => {
-    const trimmed = String(body || '').trim();
-    if (!trimmed) return;
+  socket.on('postBoard', payload => {
+    const rawBody = typeof payload === 'string' ? payload : payload?.body;
+    const rawName = typeof payload === 'object' && payload !== null ? payload.authorName : '';
+    const trimmedBody = String(rawBody || '').trim();
+    const authorName = String(rawName || '').trim() || 'カードゲーマー';
+    if (!trimmedBody) return;
     db.run(
-      `INSERT INTO board_posts (body, created_at) VALUES (?, ?)`,
-      [trimmed.slice(0, 500), Date.now()],
+      `INSERT INTO board_posts (author_name, body, created_at) VALUES (?, ?, ?)`,
+      [authorName.slice(0, 40), trimmedBody.slice(0, 500), Date.now()],
       () => broadcastState()
     );
   });
