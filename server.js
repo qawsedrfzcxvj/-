@@ -9,7 +9,6 @@ const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
 
-// SQLiteデータベース初期化（ファイル名: game.db が自動生成されます）
 const db = new sqlite3.Database('./game.db');
 db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS players (
@@ -18,16 +17,13 @@ db.serialize(() => {
   )`);
 });
 
-// ゲーム進行状態（メモリ上で管理）
 let gameState = {
   isActive: false,
   playerCount: 0,
   fieldDice: 1,
-  // inputs: { [username]: { a: number(順位), b: number(カード枚数), c: number(サイコロ) } }
   inputs: {}
 };
 
-// 点数計算ロジック
 function calculateDeltaMap() {
   const N = gameState.playerCount;
   const fieldDice = gameState.fieldDice;
@@ -38,7 +34,7 @@ function calculateDeltaMap() {
 
   const totalCardsAll = entries.reduce((sum, [_, v]) => sum + Number(v.b || 0), 0);
   const isOdd = N % 2 === 1;
-  const mid = Math.ceil(N / 2); // 奇数時の真ん中 (例: 5人なら3)
+  const mid = Math.ceil(N / 2);
   const half = N / 2;
 
   let nonLastSum = 0;
@@ -58,10 +54,8 @@ function calculateDeltaMap() {
     if (isOdd && a === mid) {
       delta = 0;
     } else if (a <= Math.floor(half)) {
-      // 上位: b * a + 場のサイコロ
       delta = (b * a) + fieldDice;
     } else {
-      // 下位(最下位除く): -(自分以外のカード枚数合計 * c * 場のサイコロ)
       const otherCards = totalCardsAll - b;
       delta = -(otherCards * c * fieldDice);
     }
@@ -69,7 +63,6 @@ function calculateDeltaMap() {
     nonLastSum += delta;
   }
 
-  // 最下位: 最下位以外の増減合計を引く（ゼロサム）
   for (const name of lastPlaceUsers) {
     deltaMap[name] = -nonLastSum;
   }
@@ -77,7 +70,6 @@ function calculateDeltaMap() {
   return deltaMap;
 }
 
-// ランキングと最新状態を全クライアントへ配信
 function broadcastState() {
   db.all(`SELECT name, points FROM players ORDER BY points DESC, name ASC`, [], (err, rows) => {
     if (err) return console.error(err);
@@ -90,13 +82,12 @@ function broadcastState() {
   });
 }
 
-// フロントエンドHTML/CSS/JS（スマホ向け・1ファイル内蔵）
 const htmlContent = `<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>大富豪2 スコア管理</title>
+<title></title>
 <style>
   :root {
     --bg: #121212;
@@ -117,8 +108,7 @@ const htmlContent = `<!DOCTYPE html>
     max-width: 480px;
     margin: 0 auto;
   }
-  h1, h2, h3 { margin-bottom: 10px; }
-  h1 { font-size: 1.4rem; text-align: center; color: #fff; }
+  h2, h3 { margin-bottom: 10px; }
   h2 { font-size: 1.1rem; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-top: 8px; }
   .card {
     background: var(--card);
@@ -173,16 +163,12 @@ const htmlContent = `<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>🎲 大富豪2 スコア管理</h1>
-
-  <!-- ログイン画面 -->
   <div id="loginView" class="card">
     <label for="usernameInput">ユーザーネーム</label>
-    <input type="text" id="usernameInput" placeholder="名前を入力 ">
+    <input type="text" id="usernameInput" placeholder="admin">
     <button onclick="login()">入室</button>
   </div>
 
-  <!-- 管理者画面 (admin) -->
   <div id="adminView" class="hidden">
     <div class="card">
       <h2>管理者コントロール <span id="adminStatusBadge" class="badge">待機中</span></h2>
@@ -201,13 +187,13 @@ const htmlContent = `<!DOCTYPE html>
       </div>
       <div id="adminActiveWrap" class="hidden">
         <button class="success" onclick="finalizeGame()">点数を確定してラウンド終了</button>
-        <button class="danger" onclick="cancelGame()">キャンセル（破棄）</button>
+        <button class="danger" onclick="cancelGame()">キャンセル</button>
       </div>
       <button class="secondary" onclick="logout()">ログアウト</button>
     </div>
 
     <div class="card">
-      <h2>現在の入力状況（プレビュー）</h2>
+      <h2>現在の入力状況</h2>
       <div id="adminInputsList">まだ入力がありません</div>
     </div>
 
@@ -217,29 +203,27 @@ const htmlContent = `<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- プレイヤー画面 -->
   <div id="playerView" class="hidden">
     <div class="card">
       <h2>プレイヤー: <span id="displayUsername"></span></h2>
       <p style="font-size:1.1rem; margin-top:4px;">現在のポイント: <strong id="displayMyPoints">0</strong> pt</p>
       <div id="joinBtnWrap" class="hidden">
-        <button class="success" onclick="showInputForm()">ゲームに参加 / 入力・編集</button>
+        <button class="success" onclick="showInputForm()">ゲームに参加</button>
       </div>
-      <button class="secondary" onclick="logout()">ログアウト</button>
     </div>
 
     <div id="playerInputCard" class="card hidden">
-      <h2>スコア入力（編集可能）</h2>
+      <h2>スコア入力</h2>
       <p style="font-size:0.85rem; color:#aaa;">
         参加人数: <span id="infoCount">-</span>人 / 場のサイコロ: <span id="infoFieldDice">-</span>
       </p>
-      <label>順位 (変数a)</label>
-      <input type="number" id="inputA" min="1" placeholder="例: 1">
-      <label>カードの枚数 (変数b)</label>
-      <input type="number" id="inputB" min="0" placeholder="例: 5">
-      <label>サイコロの目 (変数c)</label>
-      <input type="number" id="inputC" min="1" placeholder="例: 3">
-      <button onclick="submitInput()">保存 / 更新</button>
+      <label>順位</label>
+      <input type="number" id="inputA" min="1" oninput="resetSaveButton()">
+      <label>カードの枚数</label>
+      <input type="number" id="inputB" min="0" oninput="resetSaveButton()">
+      <label>サイコロの目</label>
+      <input type="number" id="inputC" min="1" oninput="resetSaveButton()">
+      <button id="saveBtn" onclick="submitInput()">保存</button>
     </div>
 
     <div class="card">
@@ -301,14 +285,32 @@ const htmlContent = `<!DOCTYPE html>
       socket.emit('cancelGame');
     }
 
+    function setSaveButtonSaved(saved) {
+      const btn = document.getElementById('saveBtn');
+      if (saved) {
+        btn.textContent = '変更';
+        btn.classList.add('danger');
+      } else {
+        btn.textContent = '保存';
+        btn.classList.remove('danger');
+      }
+    }
+
+    function resetSaveButton() {
+      setSaveButtonSaved(false);
+    }
+
     function showInputForm() {
       const card = document.getElementById('playerInputCard');
       card.classList.remove('hidden');
-      if (latestData && latestData.gameState.inputs[currentUser]) {
-        const my = latestData.gameState.inputs[currentUser];
-        document.getElementById('inputA').value = my.a ?? '';
-        document.getElementById('inputB').value = my.b ?? '';
-        document.getElementById('inputC').value = my.c ?? '';
+      const saved = latestData && latestData.gameState.inputs[currentUser];
+      if (saved) {
+        document.getElementById('inputA').value = saved.a ?? '';
+        document.getElementById('inputB').value = saved.b ?? '';
+        document.getElementById('inputC').value = saved.c ?? '';
+        setSaveButtonSaved(true);
+      } else {
+        setSaveButtonSaved(false);
       }
     }
 
@@ -318,7 +320,7 @@ const htmlContent = `<!DOCTYPE html>
       const c = Number(document.getElementById('inputC').value);
       if (!a || isNaN(b) || !c) return alert('すべての項目に数値を入力してください');
       socket.emit('submitInput', { name: currentUser, a, b, c });
-      alert('保存しました（何度でも再編集できます）');
+      setSaveButtonSaved(true);
     }
 
     function buildRankingTable(players) {
@@ -341,12 +343,10 @@ const htmlContent = `<!DOCTYPE html>
       if (!latestData) return;
       const { players, gameState, previewDelta } = latestData;
 
-      // ランキング表示
       const rankingHtml = buildRankingTable(players);
       document.getElementById('adminRanking').innerHTML = rankingHtml;
       document.getElementById('playerRanking').innerHTML = rankingHtml;
 
-      // 管理者画面の更新
       if (currentUser === 'admin') {
         const badge = document.getElementById('adminStatusBadge');
         if (gameState.isActive) {
@@ -371,7 +371,7 @@ const htmlContent = `<!DOCTYPE html>
         if (keys.length === 0) {
           document.getElementById('adminInputsList').innerHTML = '<p style="color:#aaa;">まだ入力がありません</p>';
         } else {
-          let html = '<table><tr><th>名前</th><th class="num">a(順)</th><th class="num">b(枚)</th><th class="num">c(賽)</th><th class="num">増減</th></tr>';
+          let html = '<table><tr><th>名前</th><th class="num">a</th><th class="num">b</th><th class="num">c</th><th class="num">増減</th></tr>';
           keys.forEach(k => {
             const v = gameState.inputs[k];
             const d = previewDelta[k] ?? 0;
@@ -384,7 +384,6 @@ const htmlContent = `<!DOCTYPE html>
         }
       }
 
-      // プレイヤー画面の更新
       if (currentUser && currentUser !== 'admin') {
         const me = players.find(p => p.name === currentUser);
         document.getElementById('displayMyPoints').textContent = me ? me.points : 0;
@@ -396,6 +395,7 @@ const htmlContent = `<!DOCTYPE html>
         } else {
           document.getElementById('joinBtnWrap').classList.add('hidden');
           document.getElementById('playerInputCard').classList.add('hidden');
+          setSaveButtonSaved(false);
         }
       }
     }
@@ -413,10 +413,8 @@ app.get('/', (req, res) => {
 });
 
 io.on('connection', (socket) => {
-  // 接続時に最新状態を送信
   broadcastState();
 
-  // プレイヤー登録（既存なら維持、新規なら0pt）
   socket.on('registerPlayer', (name) => {
     if (!name || name === 'admin') return;
     db.run(`INSERT OR IGNORE INTO players (name, points) VALUES (?, 0)`, [name], () => {
@@ -424,7 +422,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  // ゲーム開始
   socket.on('startGame', ({ playerCount, fieldDice }) => {
     gameState.isActive = true;
     gameState.playerCount = Number(playerCount) || 2;
@@ -433,7 +430,6 @@ io.on('connection', (socket) => {
     broadcastState();
   });
 
-  // adminによるゲーム進行中の人数・場のサイコロ変更
   socket.on('updateGameSettings', ({ playerCount, fieldDice }) => {
     if (!gameState.isActive) return;
     gameState.playerCount = Number(playerCount) || gameState.playerCount;
@@ -441,14 +437,12 @@ io.on('connection', (socket) => {
     broadcastState();
   });
 
-  // プレイヤーの入力・編集
   socket.on('submitInput', ({ name, a, b, c }) => {
     if (!gameState.isActive || !name) return;
     gameState.inputs[name] = { a: Number(a), b: Number(b), c: Number(c) };
     broadcastState();
   });
 
-  // ラウンド確定（DBへ加算してゲーム終了）
   socket.on('finalizeGame', () => {
     if (!gameState.isActive) return;
     const deltaMap = calculateDeltaMap();
@@ -465,7 +459,6 @@ io.on('connection', (socket) => {
     });
   });
 
-  // ゲームキャンセル
   socket.on('cancelGame', () => {
     gameState.isActive = false;
     gameState.inputs = {};
