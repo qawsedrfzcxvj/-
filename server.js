@@ -26,14 +26,6 @@ db.serialize(() => {
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`);
-
-  db.run(`CREATE TABLE IF NOT EXISTS board_posts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    author_name TEXT NOT NULL DEFAULT 'カードゲーマー',
-    body TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  )`);
-  db.run(`ALTER TABLE board_posts ADD COLUMN author_name TEXT NOT NULL DEFAULT 'カードゲーマー'`, () => {});
 });
 
 let gameState = {
@@ -200,18 +192,14 @@ function broadcastState() {
     if (err) return console.error(err);
     db.all(`SELECT user_id, display_name, points, elo, coins FROM players`, [], (qErr, rows) => {
       if (qErr) return console.error(qErr);
-      db.all(`SELECT id, author_name, body, created_at FROM board_posts ORDER BY id DESC LIMIT 100`, [], (bErr, posts) => {
-        if (bErr) return console.error(bErr);
-        const previewDelta = calculateDeltaMap();
-        const { list: players, rateRanking } = getEffectivePlayers(rows || [], previewDelta);
-        io.emit('stateUpdate', {
-          season,
-          players,
-          rateRanking,
-          posts: posts || [],
-          gameState,
-          previewDelta
-        });
+      const previewDelta = calculateDeltaMap();
+      const { list: players, rateRanking } = getEffectivePlayers(rows || [], previewDelta);
+      io.emit('stateUpdate', {
+        season,
+        players,
+        rateRanking,
+        gameState,
+        previewDelta
       });
     });
   });
@@ -290,7 +278,7 @@ const htmlContent = `<!DOCTYPE html>
     padding: 0;
     -webkit-tap-highlight-color: transparent;
   }
-  button, a, input, textarea { outline: none; }
+  button, a, input { outline: none; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     background: var(--bg);
@@ -330,7 +318,7 @@ const htmlContent = `<!DOCTYPE html>
     border: 1px solid var(--border);
   }
   label { display: block; font-size: 0.85rem; color: var(--muted); margin-top: 10px; margin-bottom: 4px; }
-  input[type="text"], input[type="number"], textarea {
+  input[type="text"], input[type="number"] {
     width: 100%;
     padding: 11px;
     font-size: 1rem;
@@ -339,7 +327,6 @@ const htmlContent = `<!DOCTYPE html>
     background: var(--bg);
     color: var(--text);
   }
-  textarea { resize: vertical; min-height: 76px; }
   button {
     width: 100%;
     padding: 12px;
@@ -411,7 +398,6 @@ const htmlContent = `<!DOCTYPE html>
     cursor: not-allowed;
   }
 
-  /* フォルダ風タブ（画像スタイル準拠） */
   .folder-tabs {
     display: flex;
     gap: 6px;
@@ -470,15 +456,6 @@ const htmlContent = `<!DOCTYPE html>
   .pos { color: #34d399; }
   .sub { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
   .id-tag { color: var(--muted); font-size: 0.78rem; margin-left: 4px; font-weight: normal; }
-  .post-item {
-    background: var(--card-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px;
-    margin-top: 8px;
-  }
-  .post-meta { font-size: 0.75rem; color: var(--muted); margin-bottom: 4px; }
-  .post-body { font-size: 0.92rem; white-space: pre-wrap; word-break: break-word; }
   .hidden { display: none; }
   .bottom-nav {
     position: fixed;
@@ -490,12 +467,12 @@ const htmlContent = `<!DOCTYPE html>
     background: #18191c;
     border-top: 1px solid var(--border);
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(3, 1fr);
     padding: 8px;
     gap: 6px;
     z-index: 20;
   }
-  .nav-btn { margin-top: 0; padding: 10px 4px; font-size: 0.82rem; background: var(--card); color: var(--muted); }
+  .nav-btn { margin-top: 0; padding: 10px 4px; font-size: 0.88rem; background: var(--card); color: var(--muted); }
   .nav-btn.active { background: var(--accent); color: #fff; }
 </style>
 </head>
@@ -592,7 +569,7 @@ const htmlContent = `<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- 3. ランキング（フォルダタブ風UI） -->
+      <!-- 3. ランキング -->
       <div id="tabRanking" class="hidden">
         <div class="folder-tabs">
           <button type="button" id="folderSeason" class="folder-tab active" onclick="setRankingMode(false)">シーズンランキング</button>
@@ -602,19 +579,6 @@ const htmlContent = `<!DOCTYPE html>
           <div id="rankingContainer"></div>
         </div>
       </div>
-
-      <!-- 4. 掲示板 -->
-      <div id="tabBoard" class="hidden">
-        <div class="card">
-          <h2>掲示板</h2>
-          <label for="boardNameInput">名前</label>
-          <input type="text" id="boardNameInput">
-          <label for="boardInput">本文</label>
-          <textarea id="boardInput"></textarea>
-          <button onclick="postBoard()">投稿</button>
-          <div id="boardList"></div>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -622,7 +586,6 @@ const htmlContent = `<!DOCTYPE html>
     <button id="navGame" class="nav-btn active" onclick="switchTab('game')">ゲーム</button>
     <button id="navAccount" class="nav-btn" onclick="switchTab('account')">アカウント</button>
     <button id="navRanking" class="nav-btn" onclick="switchTab('ranking')">ランキング</button>
-    <button id="navBoard" class="nav-btn" onclick="switchTab('board')">掲示板</button>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
@@ -649,14 +612,14 @@ const htmlContent = `<!DOCTYPE html>
 
     function getRateColor(elo) {
       const r = Number(elo) || 0;
-      if (r >= 1950) return '#f87171'; // 赤
-      if (r >= 1800) return '#fb923c'; // 橙
-      if (r >= 1650) return '#facc15'; // 黄
-      if (r >= 1500) return '#60a5fa'; // 青
-      if (r >= 1350) return '#38bdf8'; // 水
-      if (r >= 1200) return '#34d399'; // 緑
-      if (r >= 1100) return '#c08457'; // 茶
-      return '#9ca3af';                // 灰
+      if (r >= 1950) return '#f87171';
+      if (r >= 1800) return '#fb923c';
+      if (r >= 1650) return '#facc15';
+      if (r >= 1500) return '#60a5fa';
+      if (r >= 1350) return '#38bdf8';
+      if (r >= 1200) return '#34d399';
+      if (r >= 1100) return '#c08457';
+      return '#9ca3af';
     }
 
     function getFrameClass(overallRank) {
@@ -712,7 +675,7 @@ const htmlContent = `<!DOCTYPE html>
 
     function switchTab(tab) {
       currentTab = tab;
-      ['game', 'account', 'ranking', 'board'].forEach(t => {
+      ['game', 'account', 'ranking'].forEach(t => {
         const cap = t[0].toUpperCase() + t.slice(1);
         document.getElementById('nav' + cap).classList.toggle('active', t === tab);
         document.getElementById('tab' + cap).classList.toggle('hidden', t !== tab);
@@ -850,16 +813,6 @@ const htmlContent = `<!DOCTYPE html>
       setSaveButtonSaved(true);
     }
 
-    function postBoard() {
-      const nameInput = document.getElementById('boardNameInput');
-      const bodyInput = document.getElementById('boardInput');
-      const authorName = nameInput.value.trim();
-      const body = bodyInput.value.trim();
-      if (!body) return;
-      socket.emit('postBoard', { authorName, body });
-      bodyInput.value = '';
-    }
-
     function buildSeasonRankingTable(players, isAdmin) {
       if (!players || players.length === 0) return '<p class="sub">データがありません</p>';
       let html = '<table><tr><th>#</th><th>ユーザー</th><th class="num">pt</th>';
@@ -903,24 +856,13 @@ const htmlContent = `<!DOCTYPE html>
 
     function render() {
       if (!latestData) return;
-      const { season, players, rateRanking, posts, gameState, previewDelta } = latestData;
+      const { season, players, rateRanking, gameState, previewDelta } = latestData;
       const isAdmin = currentUserId === 'admin';
 
       document.getElementById('seasonLabel').textContent = \`\${season.seasonLabel} / 残\${season.remainingDays}日\`;
       document.getElementById('rankingContainer').innerHTML = showTotalRanking
         ? buildTotalRankingTable(rateRanking, isAdmin)
         : buildSeasonRankingTable(players, isAdmin);
-
-      // 掲示板
-      if (!posts || posts.length === 0) {
-        document.getElementById('boardList').innerHTML = '<p class="sub">まだ投稿がありません</p>';
-      } else {
-        document.getElementById('boardList').innerHTML = posts.map(p => {
-          const dt = new Date(p.created_at).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-          const author = p.author_name && p.author_name.trim() ? p.author_name : 'カードゲーマー';
-          return \`<div class="post-item"><div class="post-meta">\${escapeHtml(author)} · \${dt}</div><div class="post-body">\${escapeHtml(p.body)}</div></div>\`;
-        }).join('');
-      }
 
       if (isAdmin) {
         document.getElementById('topRatePill').textContent = 'レート ADMIN';
@@ -1052,19 +994,6 @@ io.on('connection', socket => {
       broadcastState();
       checkAutoFinish();
     });
-  });
-
-  socket.on('postBoard', payload => {
-    const rawBody = typeof payload === 'string' ? payload : payload?.body;
-    const rawName = typeof payload === 'object' && payload !== null ? payload.authorName : '';
-    const trimmedBody = String(rawBody || '').trim();
-    const authorName = String(rawName || '').trim() || 'カードゲーマー';
-    if (!trimmedBody) return;
-    db.run(
-      `INSERT INTO board_posts (author_name, body, created_at) VALUES (?, ?, ?)`,
-      [authorName.slice(0, 40), trimmedBody.slice(0, 500), Date.now()],
-      () => broadcastState()
-    );
   });
 
   socket.on('startGame', ({ playerCount, fieldDice }) => {
