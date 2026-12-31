@@ -12,7 +12,8 @@ const PORT = process.env.PORT || 3000;
 const db = new sqlite3.Database('./game.db');
 db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS players (
-    name TEXT PRIMARY KEY,
+    user_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
     points INTEGER DEFAULT 0
   )`);
 });
@@ -25,57 +26,92 @@ let gameState = {
 };
 
 function calculateDeltaMap() {
-  const N = gameState.playerCount;
-  const fieldDice = gameState.fieldDice;
-  const entries = Object.entries(gameState.inputs).filter(([_, v]) => v && v.a && v.b !== null && v.c !== null);
+  const N = Number(gameState.playerCount) || 0;
+  const fieldDice = Number(gameState.fieldDice) || 0;
+  const entries = Object.entries(gameState.inputs).filter(
+    ([_, v]) => v && Number(v.a) > 0 && v.b !== null && v.c !== null
+  );
   const deltaMap = {};
 
   if (N <= 0 || entries.length === 0) return deltaMap;
 
   const totalCardsAll = entries.reduce((sum, [_, v]) => sum + Number(v.b || 0), 0);
   const isOdd = N % 2 === 1;
-  const mid = Math.ceil(N / 2);
+  const mid = (N + 1) / 2;
   const half = N / 2;
 
   let nonLastSum = 0;
-  let lastPlaceUsers = [];
+  const lastPlaceUsers = [];
 
-  for (const [name, v] of entries) {
+  for (const [userId, v] of entries) {
     const a = Number(v.a);
     const b = Number(v.b);
     const c = Number(v.c);
 
     if (a === N) {
-      lastPlaceUsers.push(name);
+      lastPlaceUsers.push(userId);
       continue;
     }
 
     let delta = 0;
     if (isOdd && a === mid) {
       delta = 0;
-    } else if (a <= Math.floor(half)) {
-      delta = (b * a) + fieldDice;
+    } else if (a < half) {
+      delta = b * c + fieldDice;
     } else {
       const otherCards = totalCardsAll - b;
       delta = -(otherCards * c * fieldDice);
     }
-    deltaMap[name] = delta;
+
+    deltaMap[userId] = delta;
     nonLastSum += delta;
   }
 
-  for (const name of lastPlaceUsers) {
-    deltaMap[name] = -nonLastSum;
+  for (const userId of lastPlaceUsers) {
+    deltaMap[userId] = -nonLastSum;
   }
 
   return deltaMap;
 }
 
+function getEffectivePlayers(rows, deltaMap) {
+  const map = new Map();
+  for (const r of rows) {
+    map.set(r.user_id, {
+      user_id: r.user_id,
+      display_name: r.display_name,
+      base_points: Number(r.points) || 0,
+      delta: Number(deltaMap[r.user_id] || 0),
+      points: (Number(r.points) || 0) + (Number(deltaMap[r.user_id] || 0))
+    });
+  }
+
+  for (const [userId, delta] of Object.entries(deltaMap)) {
+    if (!map.has(userId)) {
+      map.set(userId, {
+        user_id: userId,
+        display_name: userId,
+        base_points: 0,
+        delta: Number(delta) || 0,
+        points: Number(delta) || 0
+      });
+    }
+  }
+
+  const list = Array.from(map.values());
+  list.sort((a, b) => b.points - a.points || a.display_name.localeCompare(b.display_name, 'ja'));
+  const lowestPoints = list.length > 0 ? Math.min(...list.map(p => p.points)) : 0;
+  return { list, lowestPoints };
+}
+
 function broadcastState() {
-  db.all(`SELECT name, points FROM players ORDER BY points DESC, name ASC`, [], (err, rows) => {
+  db.all(`SELECT user_id, display_name, points FROM players`, [], (err, rows) => {
     if (err) return console.error(err);
     const previewDelta = calculateDeltaMap();
+    const { list: players, lowestPoints } = getEffectivePlayers(rows, previewDelta);
     io.emit('stateUpdate', {
-      players: rows,
+      players,
+      lowestPoints,
       gameState,
       previewDelta
     });
@@ -94,7 +130,6 @@ const htmlContent = `<!DOCTYPE html>
     --card: #1e1e1e;
     --text: #f0f0f0;
     --accent: #3b82f6;
-    --accent-hover: #2563eb;
     --danger: #ef4444;
     --success: #10b981;
     --border: #333;
@@ -108,8 +143,7 @@ const htmlContent = `<!DOCTYPE html>
     max-width: 480px;
     margin: 0 auto;
   }
-  h2, h3 { margin-bottom: 10px; }
-  h2 { font-size: 1.1rem; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-top: 8px; }
+  h2 { font-size: 1.1rem; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-bottom: 10px; }
   .card {
     background: var(--card);
     border-radius: 12px;
@@ -160,12 +194,13 @@ const htmlContent = `<!DOCTYPE html>
     background: #374151;
     margin-left: 6px;
   }
+  .sub { font-size: 0.85rem; color: #aaa; margin-top: 6px; }
 </style>
 </head>
 <body>
   <div id="loginView" class="card">
-    <label for="usernameInput">ユーザーネーム</label>
-    <input type="text" id="usernameInput" placeholder="admin">
+    <label for="userIdInput">ユーザーID</label>
+    <input type="text" id="userIdInput" autocomplete="username">
     <button onclick="login()">入室</button>
   </div>
 
@@ -199,22 +234,30 @@ const htmlContent = `<!DOCTYPE html>
 
     <div class="card">
       <h2>現在のランキング</h2>
+      <div class="sub">現時点の最下位の点数: <strong id="adminLowestPoints">0</strong> pt</div>
       <div id="adminRanking"></div>
     </div>
   </div>
 
   <div id="playerView" class="hidden">
     <div class="card">
-      <h2>プレイヤー: <span id="displayUsername"></span></h2>
-      <p style="font-size:1.1rem; margin-top:4px;">現在のポイント: <strong id="displayMyPoints">0</strong> pt</p>
+      <h2>ユーザーID: <span id="displayUserId"></span></h2>
+      <label for="displayNameInput">表示ユーザーネーム</label>
+      <div class="row">
+        <input type="text" id="displayNameInput">
+        <button style="margin-top:0; width:auto; padding:0 16px;" onclick="updateDisplayName()">名称変更</button>
+      </div>
+      <p style="font-size:1.1rem; margin-top:12px;">現在のポイント: <strong id="displayMyPoints">0</strong> pt</p>
+      <p id="myDeltaInfo" class="sub"></p>
       <div id="joinBtnWrap" class="hidden">
         <button class="success" onclick="showInputForm()">ゲームに参加</button>
       </div>
+      <button class="danger" onclick="logout()">ログアウト</button>
     </div>
 
     <div id="playerInputCard" class="card hidden">
       <h2>スコア入力</h2>
-      <p style="font-size:0.85rem; color:#aaa;">
+      <p class="sub">
         参加人数: <span id="infoCount">-</span>人 / 場のサイコロ: <span id="infoFieldDice">-</span>
       </p>
       <label>順位</label>
@@ -228,37 +271,55 @@ const htmlContent = `<!DOCTYPE html>
 
     <div class="card">
       <h2>現在のランキング</h2>
+      <div class="sub">現時点の最下位の点数: <strong id="playerLowestPoints">0</strong> pt</div>
       <div id="playerRanking"></div>
     </div>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
   <script>
+    const STORAGE_KEY = 'daifugo2_user_id';
     const socket = io();
-    let currentUser = null;
+    let currentUserId = null;
     let latestData = null;
 
-    function login() {
-      const name = document.getElementById('usernameInput').value.trim();
-      if (!name) return alert('ユーザーネームを入力してください');
-      currentUser = name;
+    function applyUserId(userId) {
+      currentUserId = userId;
+      localStorage.setItem(STORAGE_KEY, userId);
       document.getElementById('loginView').classList.add('hidden');
-      if (name === 'admin') {
+      if (userId === 'admin') {
+        document.getElementById('playerView').classList.add('hidden');
         document.getElementById('adminView').classList.remove('hidden');
       } else {
+        document.getElementById('adminView').classList.add('hidden');
         document.getElementById('playerView').classList.remove('hidden');
-        document.getElementById('displayUsername').textContent = name;
-        socket.emit('registerPlayer', name);
+        document.getElementById('displayUserId').textContent = userId;
+        socket.emit('registerPlayer', userId);
       }
       render();
     }
 
+    function login() {
+      const userId = document.getElementById('userIdInput').value.trim();
+      if (!userId) return alert('ユーザーIDを入力してください');
+      applyUserId(userId);
+    }
+
     function logout() {
-      currentUser = null;
+      localStorage.removeItem(STORAGE_KEY);
+      currentUserId = null;
       document.getElementById('adminView').classList.add('hidden');
       document.getElementById('playerView').classList.add('hidden');
       document.getElementById('playerInputCard').classList.add('hidden');
+      document.getElementById('userIdInput').value = '';
       document.getElementById('loginView').classList.remove('hidden');
+    }
+
+    function updateDisplayName() {
+      if (!currentUserId || currentUserId === 'admin') return;
+      const name = document.getElementById('displayNameInput').value.trim();
+      if (!name) return alert('ユーザーネームを入力してください');
+      socket.emit('updateDisplayName', { userId: currentUserId, displayName: name });
     }
 
     function startGame() {
@@ -303,7 +364,7 @@ const htmlContent = `<!DOCTYPE html>
     function showInputForm() {
       const card = document.getElementById('playerInputCard');
       card.classList.remove('hidden');
-      const saved = latestData && latestData.gameState.inputs[currentUser];
+      const saved = latestData && latestData.gameState.inputs[currentUserId];
       if (saved) {
         document.getElementById('inputA').value = saved.a ?? '';
         document.getElementById('inputB').value = saved.b ?? '';
@@ -319,15 +380,15 @@ const htmlContent = `<!DOCTYPE html>
       const b = Number(document.getElementById('inputB').value);
       const c = Number(document.getElementById('inputC').value);
       if (!a || isNaN(b) || !c) return alert('すべての項目に数値を入力してください');
-      socket.emit('submitInput', { name: currentUser, a, b, c });
+      socket.emit('submitInput', { userId: currentUserId, a, b, c });
       setSaveButtonSaved(true);
     }
 
     function buildRankingTable(players) {
       if (!players || players.length === 0) return '<p style="color:#aaa;">まだデータがありません</p>';
-      let html = '<table><tr><th>#</th><th>名前</th><th class="num">pt</th></tr>';
+      let html = '<table><tr><th>#</th><th>ユーザーネーム</th><th class="num">pt</th></tr>';
       players.forEach((p, idx) => {
-        html += \`<tr><td>\${idx + 1}</td><td>\${escapeHtml(p.name)}</td><td class="num">\${p.points}</td></tr>\`;
+        html += \`<tr><td>\${idx + 1}</td><td>\${escapeHtml(p.display_name)}</td><td class="num">\${p.points}</td></tr>\`;
       });
       html += '</table>';
       return html;
@@ -341,13 +402,15 @@ const htmlContent = `<!DOCTYPE html>
 
     function render() {
       if (!latestData) return;
-      const { players, gameState, previewDelta } = latestData;
+      const { players, lowestPoints, gameState, previewDelta } = latestData;
 
       const rankingHtml = buildRankingTable(players);
       document.getElementById('adminRanking').innerHTML = rankingHtml;
       document.getElementById('playerRanking').innerHTML = rankingHtml;
+      document.getElementById('adminLowestPoints').textContent = lowestPoints ?? 0;
+      document.getElementById('playerLowestPoints').textContent = lowestPoints ?? 0;
 
-      if (currentUser === 'admin') {
+      if (currentUserId === 'admin') {
         const badge = document.getElementById('adminStatusBadge');
         if (gameState.isActive) {
           badge.textContent = '進行中';
@@ -373,20 +436,34 @@ const htmlContent = `<!DOCTYPE html>
         } else {
           let html = '<table><tr><th>名前</th><th class="num">a</th><th class="num">b</th><th class="num">c</th><th class="num">増減</th></tr>';
           keys.forEach(k => {
+            const p = players.find(item => item.user_id === k);
+            const label = p ? p.display_name : k;
             const v = gameState.inputs[k];
             const d = previewDelta[k] ?? 0;
             const cls = d > 0 ? 'pos' : (d < 0 ? 'neg' : '');
             const sign = d > 0 ? '+' : '';
-            html += \`<tr><td>\${escapeHtml(k)}</td><td class="num">\${v.a}</td><td class="num">\${v.b}</td><td class="num">\${v.c}</td><td class="num \${cls}">\${sign}\${d}</td></tr>\`;
+            html += \`<tr><td>\${escapeHtml(label)}</td><td class="num">\${v.a}</td><td class="num">\${v.b}</td><td class="num">\${v.c}</td><td class="num \${cls}">\${sign}\${d}</td></tr>\`;
           });
           html += '</table>';
           document.getElementById('adminInputsList').innerHTML = html;
         }
       }
 
-      if (currentUser && currentUser !== 'admin') {
-        const me = players.find(p => p.name === currentUser);
+      if (currentUserId && currentUserId !== 'admin') {
+        const me = players.find(p => p.user_id === currentUserId);
         document.getElementById('displayMyPoints').textContent = me ? me.points : 0;
+        const nameInput = document.getElementById('displayNameInput');
+        if (me && document.activeElement !== nameInput && !nameInput.value) {
+          nameInput.value = me.display_name;
+        }
+        const delta = me ? me.delta : 0;
+        if (gameState.isActive && gameState.inputs[currentUserId]) {
+          const sign = delta > 0 ? '+' : '';
+          document.getElementById('myDeltaInfo').textContent = \`入力反映中: \${sign}\${delta} pt（確定前 \${me ? me.base_points : 0} pt）\`;
+        } else {
+          document.getElementById('myDeltaInfo').textContent = '';
+        }
+
         document.getElementById('infoCount').textContent = gameState.playerCount;
         document.getElementById('infoFieldDice').textContent = gameState.fieldDice;
 
@@ -399,6 +476,13 @@ const htmlContent = `<!DOCTYPE html>
         }
       }
     }
+
+    socket.on('connect', () => {
+      const savedId = localStorage.getItem(STORAGE_KEY);
+      if (savedId) {
+        applyUserId(savedId);
+      }
+    });
 
     socket.on('stateUpdate', (data) => {
       latestData = data;
@@ -415,11 +499,23 @@ app.get('/', (req, res) => {
 io.on('connection', (socket) => {
   broadcastState();
 
-  socket.on('registerPlayer', (name) => {
-    if (!name || name === 'admin') return;
-    db.run(`INSERT OR IGNORE INTO players (name, points) VALUES (?, 0)`, [name], () => {
-      broadcastState();
-    });
+  socket.on('registerPlayer', (userId) => {
+    if (!userId || userId === 'admin') return;
+    db.run(
+      `INSERT OR IGNORE INTO players (user_id, display_name, points) VALUES (?, ?, 0)`,
+      [userId, userId],
+      () => broadcastState()
+    );
+  });
+
+  socket.on('updateDisplayName', ({ userId, displayName }) => {
+    if (!userId || userId === 'admin' || !displayName) return;
+    db.run(
+      `INSERT INTO players (user_id, display_name, points) VALUES (?, ?, 0)
+       ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name`,
+      [userId, displayName],
+      () => broadcastState()
+    );
   });
 
   socket.on('startGame', ({ playerCount, fieldDice }) => {
@@ -437,19 +533,19 @@ io.on('connection', (socket) => {
     broadcastState();
   });
 
-  socket.on('submitInput', ({ name, a, b, c }) => {
-    if (!gameState.isActive || !name) return;
-    gameState.inputs[name] = { a: Number(a), b: Number(b), c: Number(c) };
+  socket.on('submitInput', ({ userId, a, b, c }) => {
+    if (!gameState.isActive || !userId) return;
+    gameState.inputs[userId] = { a: Number(a), b: Number(b), c: Number(c) };
     broadcastState();
   });
 
   socket.on('finalizeGame', () => {
     if (!gameState.isActive) return;
     const deltaMap = calculateDeltaMap();
-    const stmt = db.prepare(`UPDATE players SET points = points + ? WHERE name = ?`);
     db.serialize(() => {
-      for (const [name, delta] of Object.entries(deltaMap)) {
-        stmt.run(delta, name);
+      const stmt = db.prepare(`UPDATE players SET points = points + ? WHERE user_id = ?`);
+      for (const [userId, delta] of Object.entries(deltaMap)) {
+        stmt.run(delta, userId);
       }
       stmt.finalize(() => {
         gameState.isActive = false;
