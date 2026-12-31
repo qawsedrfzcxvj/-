@@ -23,6 +23,11 @@ db.serialize(() => {
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`);
+  db.run(`CREATE TABLE IF NOT EXISTS board_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`);
 });
 
 let gameState = {
@@ -40,14 +45,6 @@ function getCurrentSeasonInfo(nowMs = Date.now()) {
   const nextResetMs = EPOCH_MS + seasonNumber * WEEK_MS;
   const remainingDays = Math.max(1, Math.ceil((nextResetMs - nowMs) / (24 * 60 * 60 * 1000)));
   return { seasonNumber, seasonLabel: `シーズン${seasonNumber}`, remainingDays };
-}
-
-function getRankTier(elo) {
-  if (elo >= 1600) return 'S';
-  if (elo >= 1450) return 'A';
-  if (elo >= 1300) return 'B';
-  if (elo >= 1150) return 'C';
-  return 'D';
 }
 
 function getUniqueDisplayName(desiredName, excludeUserId, callback) {
@@ -84,16 +81,12 @@ function calculateDeltaMap() {
     }
     let delta = 0;
     if (v.tier === 'top') {
-      const b = Number(v.b || 0);
-      const c = Number(v.c || 0);
-      delta = b * c * fieldDice;
+      delta = Number(v.b || 0) * Number(v.c || 0) * fieldDice;
     } else if (v.tier === 'mid') {
       delta = 0;
     } else if (v.tier === 'low') {
-      const b = Number(v.b || 0);
-      const c = Number(v.c || 0);
-      const otherCards = totalCardsAll - b;
-      delta = -(otherCards * c * fieldDice);
+      const otherCards = totalCardsAll - Number(v.b || 0);
+      delta = -(otherCards * Number(v.c || 0) * fieldDice);
     }
     deltaMap[userId] = delta;
     nonLastSum += delta;
@@ -144,7 +137,6 @@ function checkAndRotateSeason(callback) {
     if (row.value === currentKey) {
       return callback(null, current);
     }
-
     db.run(`UPDATE players SET points = 0`, [], () => {
       db.run(
         `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_number', ?)`,
@@ -164,11 +156,9 @@ function getEffectivePlayers(rows, deltaMap) {
       user_id: r.user_id,
       display_name: r.display_name,
       elo: Number(r.elo) || 1200,
-      rank_tier: getRankTier(Number(r.elo) || 1200),
       base_points: basePoints,
       delta,
-      points: basePoints + delta,
-      deficit_from_lowest: 0
+      points: basePoints + delta
     });
   }
 
@@ -178,24 +168,17 @@ function getEffectivePlayers(rows, deltaMap) {
         user_id: userId,
         display_name: userId,
         elo: 1200,
-        rank_tier: 'C',
         base_points: 0,
         delta: Number(delta) || 0,
-        points: Number(delta) || 0,
-        deficit_from_lowest: 0
+        points: Number(delta) || 0
       });
     }
   }
 
   const list = Array.from(map.values());
   list.sort((a, b) => b.points - a.points || a.display_name.localeCompare(b.display_name, 'ja'));
-  const lowestPoints = list.length > 0 ? Math.min(...list.map(p => p.points)) : 0;
-  for (const p of list) {
-    p.deficit_from_lowest = lowestPoints - p.points;
-  }
-
-  const eloRanking = [...list].sort((a, b) => b.elo - a.elo || a.display_name.localeCompare(b.display_name, 'ja'));
-  return { list, eloRanking, lowestPoints };
+  const rateRanking = [...list].sort((a, b) => b.elo - a.elo || a.display_name.localeCompare(b.display_name, 'ja'));
+  return { list, rateRanking };
 }
 
 function broadcastState() {
@@ -203,15 +186,18 @@ function broadcastState() {
     if (err) return console.error(err);
     db.all(`SELECT user_id, display_name, points, elo FROM players`, [], (qErr, rows) => {
       if (qErr) return console.error(qErr);
-      const previewDelta = calculateDeltaMap();
-      const { list: players, eloRanking, lowestPoints } = getEffectivePlayers(rows || [], previewDelta);
-      io.emit('stateUpdate', {
-        season,
-        players,
-        eloRanking,
-        lowestPoints,
-        gameState,
-        previewDelta
+      db.all(`SELECT id, body, created_at FROM board_posts ORDER BY id DESC LIMIT 100`, [], (bErr, posts) => {
+        if (bErr) return console.error(bErr);
+        const previewDelta = calculateDeltaMap();
+        const { list: players, rateRanking } = getEffectivePlayers(rows || [], previewDelta);
+        io.emit('stateUpdate', {
+          season,
+          players,
+          rateRanking,
+          posts: posts || [],
+          gameState,
+          previewDelta
+        });
       });
     });
   });
@@ -279,7 +265,15 @@ const htmlContent = `<!DOCTYPE html>
     --success: #23a559;
     --border: #3f4147;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button, a, input, textarea {
+    outline: none;
+  }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     background: var(--bg);
@@ -300,7 +294,7 @@ const htmlContent = `<!DOCTYPE html>
     justify-content: space-between;
     align-items: center;
   }
-  .rank-pill {
+  .rate-pill {
     background: var(--card-2);
     border: 1px solid var(--border);
     border-radius: 999px;
@@ -319,7 +313,7 @@ const htmlContent = `<!DOCTYPE html>
     border: 1px solid var(--border);
   }
   label { display: block; font-size: 0.85rem; color: var(--muted); margin-top: 10px; margin-bottom: 4px; }
-  input[type="text"], input[type="number"] {
+  input[type="text"], input[type="number"], textarea {
     width: 100%;
     padding: 11px;
     font-size: 1rem;
@@ -328,6 +322,7 @@ const htmlContent = `<!DOCTYPE html>
     background: var(--bg);
     color: var(--text);
   }
+  textarea { resize: vertical; min-height: 76px; }
   button {
     width: 100%;
     padding: 12px;
@@ -339,6 +334,8 @@ const htmlContent = `<!DOCTYPE html>
     background: var(--accent);
     color: #fff;
     cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
   }
   button.success { background: var(--success); }
   button.danger { background: var(--danger); }
@@ -369,11 +366,7 @@ const htmlContent = `<!DOCTYPE html>
     transform: rotate(-90deg);
     pointer-events: none;
   }
-  .radial-track {
-    fill: none;
-    stroke: #3f4147;
-    stroke-width: 8;
-  }
+  .radial-track { fill: none; stroke: #3f4147; stroke-width: 8; }
   .radial-progress {
     fill: none;
     stroke: #38c172;
@@ -387,7 +380,7 @@ const htmlContent = `<!DOCTYPE html>
     border-radius: 50%;
     margin-top: 0;
     background: var(--success);
-    font-size: 1.05rem;
+    font-size: 1.15rem;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -404,10 +397,19 @@ const htmlContent = `<!DOCTYPE html>
   th, td { padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: left; }
   th { color: var(--muted); font-weight: normal; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .neg { color: #f87171; font-size: 0.82rem; }
+  .neg { color: #f87171; }
   .pos { color: #34d399; }
   .sub { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
   .id-tag { color: var(--muted); font-size: 0.78rem; margin-left: 4px; }
+  .post-item {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    margin-top: 8px;
+  }
+  .post-meta { font-size: 0.75rem; color: var(--muted); margin-bottom: 4px; }
+  .post-body { font-size: 0.92rem; white-space: pre-wrap; word-break: break-word; }
   .hidden { display: none; }
   .bottom-nav {
     position: fixed;
@@ -419,18 +421,18 @@ const htmlContent = `<!DOCTYPE html>
     background: #18191c;
     border-top: 1px solid var(--border);
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     padding: 8px;
     gap: 6px;
     z-index: 20;
   }
-  .nav-btn { margin-top: 0; padding: 10px 6px; font-size: 0.88rem; background: var(--card); color: var(--muted); }
+  .nav-btn { margin-top: 0; padding: 10px 4px; font-size: 0.82rem; background: var(--card); color: var(--muted); }
   .nav-btn.active { background: var(--accent); color: #fff; }
 </style>
 </head>
 <body>
   <div class="top-bar">
-    <div id="topRankPill" class="rank-pill">RANK -</div>
+    <div id="topRatePill" class="rate-pill">レート -</div>
     <div id="seasonLabel" class="season-meta">シーズン1 / 残7日</div>
   </div>
 
@@ -441,117 +443,113 @@ const htmlContent = `<!DOCTYPE html>
       <button onclick="login()">入室</button>
     </div>
 
-    <div id="adminView" class="hidden">
-      <div id="adminTabGame">
+    <div id="mainView" class="hidden">
+      <!-- 1. ランキング -->
+      <div id="tabRanking">
         <div class="card">
-          <h2>管理者コントロール</h2>
-          <div class="row">
-            <div>
-              <label>参加人数</label>
-              <input type="number" id="adminPlayerCount" min="2" onchange="updateAdminSettings()">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+            <h2 id="rankingTitle" style="border:none; margin:0; padding:0;">シーズンランキング</h2>
+            <button id="toggleRankingBtn" class="secondary" style="width:auto; margin:0; padding:6px 12px; font-size:0.82rem;" onclick="toggleRankingMode()">レートランキングを見る</button>
+          </div>
+          <div id="rankingContainer"></div>
+        </div>
+      </div>
+
+      <!-- 2. ゲーム -->
+      <div id="tabGame" class="hidden">
+        <div id="adminGameSection" class="hidden">
+          <div class="card">
+            <h2>管理者コントロール</h2>
+            <div class="row">
+              <div>
+                <label>参加人数</label>
+                <input type="number" id="adminPlayerCount" min="2" onchange="updateAdminSettings()">
+              </div>
+              <div>
+                <label>場のサイコロ</label>
+                <input type="number" id="adminFieldDice" min="1" onchange="updateAdminSettings()">
+              </div>
             </div>
-            <div>
-              <label>場のサイコロ</label>
-              <input type="number" id="adminFieldDice" min="1" onchange="updateAdminSettings()">
+            <div id="adminStartWrap">
+              <button class="success" onclick="startGame()">ゲームスタート</button>
+            </div>
+            <div id="adminActiveWrap" class="hidden">
+              <button class="success" onclick="finalizeGame()">点数を確定してラウンド終了</button>
+              <button class="danger" onclick="cancelGame()">キャンセル</button>
             </div>
           </div>
-          <div id="adminStartWrap">
-            <button class="success" onclick="startGame()">ゲームスタート</button>
-          </div>
-          <div id="adminActiveWrap" class="hidden">
-            <button class="success" onclick="finalizeGame()">点数を確定してラウンド終了</button>
-            <button class="danger" onclick="cancelGame()">キャンセル</button>
+          <div class="card">
+            <h2>現在の入力状況</h2>
+            <div id="adminInputsList">まだ入力がありません</div>
           </div>
         </div>
-        <div class="card">
-          <h2>現在の入力状況</h2>
-          <div id="adminInputsList">まだ入力がありません</div>
-        </div>
-      </div>
 
-      <div id="adminTabAccount" class="hidden">
-        <div class="card">
-          <h2>管理者アカウント</h2>
-          <p class="sub">ID: admin</p>
-          <button class="danger" onclick="logout()">ログアウト</button>
-        </div>
-      </div>
-
-      <div id="adminTabRanking" class="hidden">
-        <div class="card">
-          <h2>シーズンポイントランキング</h2>
-          <div id="adminRanking"></div>
-        </div>
-        <div class="card">
-          <h2>総合ELOレートランキング</h2>
-          <div id="adminEloRanking"></div>
-        </div>
-      </div>
-    </div>
-
-    <div id="playerView" class="hidden">
-      <div id="playerTabGame">
-        <div class="card quest-wrap">
-          <div class="radial-btn-wrap">
-            <svg class="radial-svg" viewBox="0 0 152 152">
-              <circle class="radial-track" cx="76" cy="76" r="68"></circle>
-              <circle id="radialCircle" class="radial-progress" cx="76" cy="76" r="68"></circle>
-            </svg>
-            <button id="questCircleBtn" class="quest-circle disabled">ゲームが開始していません</button>
-          </div>
-          <p id="questSubInfo" class="sub"></p>
-        </div>
-
-        <div id="playerInputCard" class="card hidden">
-          <h2>スコア入力</h2>
-          <div class="tier-grid">
-            <button type="button" id="tier-top" class="tier-btn" onclick="selectTier('top')">上位</button>
-            <button type="button" id="tier-mid" class="tier-btn" onclick="selectTier('mid')">中間</button>
-            <button type="button" id="tier-low" class="tier-btn" onclick="selectTier('low')">下位</button>
-            <button type="button" id="tier-last" class="tier-btn" onclick="selectTier('last')">最下位</button>
+        <div id="playerGameSection" class="hidden">
+          <div class="card quest-wrap">
+            <div class="radial-btn-wrap">
+              <svg class="radial-svg" viewBox="0 0 152 152">
+                <circle class="radial-track" cx="76" cy="76" r="68"></circle>
+                <circle id="radialCircle" class="radial-progress" cx="76" cy="76" r="68"></circle>
+              </svg>
+              <button id="questCircleBtn" class="quest-circle disabled">ゲームが開始していません</button>
+            </div>
+            <p id="questSubInfo" class="sub"></p>
           </div>
 
-          <div id="cardDiceFields">
-            <label>カードの枚数</label>
-            <input type="number" id="inputB" min="0" oninput="resetSaveButton()">
-            <label>サイコロの目</label>
-            <input type="number" id="inputC" min="1" oninput="resetSaveButton()">
-            <button id="saveBtn" onclick="submitInput()">決定</button>
+          <div id="playerInputCard" class="card hidden">
+            <h2>スコア入力</h2>
+            <div class="tier-grid">
+              <button type="button" id="tier-top" class="tier-btn" onclick="selectTier('top')">上位</button>
+              <button type="button" id="tier-mid" class="tier-btn" onclick="selectTier('mid')">中間</button>
+              <button type="button" id="tier-low" class="tier-btn" onclick="selectTier('low')">下位</button>
+              <button type="button" id="tier-last" class="tier-btn" onclick="selectTier('last')">最下位</button>
+            </div>
+
+            <div id="cardDiceFields">
+              <label>カードの枚数</label>
+              <input type="number" id="inputB" min="0" oninput="resetSaveButton()">
+              <label>サイコロの目</label>
+              <input type="number" id="inputC" min="1" oninput="resetSaveButton()">
+              <button id="saveBtn" onclick="submitInput()">決定</button>
+            </div>
           </div>
         </div>
       </div>
 
-      <div id="playerTabAccount" class="hidden">
+      <!-- 3. アカウント -->
+      <div id="tabAccount" class="hidden">
         <div class="card">
           <h2>アカウント</h2>
           <p class="sub">ユーザーID: <strong id="displayUserId"></strong></p>
-          <p class="sub">現在のレート: <strong id="displayElo">1200</strong> (<span id="displayRankTier">C</span>)</p>
-          <label for="displayNameInput">表示ユーザーネーム</label>
-          <div class="row">
-            <input type="text" id="displayNameInput">
-            <button style="margin-top:0; width:auto; padding:0 16px;" onclick="updateDisplayName()">変更</button>
+          <p id="playerRateRow" class="sub">現在のレート: <strong id="displayRate">1200</strong></p>
+          <div id="displayNameSection">
+            <label for="displayNameInput">表示ユーザーネーム</label>
+            <div class="row">
+              <input type="text" id="displayNameInput">
+              <button style="margin-top:0; width:auto; padding:0 16px;" onclick="updateDisplayName()">変更</button>
+            </div>
           </div>
           <button class="danger" onclick="logout()">ログアウト</button>
         </div>
       </div>
 
-      <div id="playerTabRanking" class="hidden">
+      <!-- 4. 掲示板 -->
+      <div id="tabBoard" class="hidden">
         <div class="card">
-          <h2>シーズンポイントランキング</h2>
-          <div id="playerRanking"></div>
-        </div>
-        <div class="card">
-          <h2>総合ELOレートランキング</h2>
-          <div id="playerEloRanking"></div>
+          <h2>匿名掲示板</h2>
+          <textarea id="boardInput" placeholder="匿名で投稿"></textarea>
+          <button onclick="postBoard()">投稿</button>
+          <div id="boardList"></div>
         </div>
       </div>
     </div>
   </div>
 
   <div id="bottomNav" class="bottom-nav hidden">
-    <button id="navGame" class="nav-btn active" onclick="switchTab('game')">ゲーム</button>
+    <button id="navRanking" class="nav-btn active" onclick="switchTab('ranking')">ランキング</button>
+    <button id="navGame" class="nav-btn" onclick="switchTab('game')">ゲーム</button>
     <button id="navAccount" class="nav-btn" onclick="switchTab('account')">アカウント</button>
-    <button id="navRanking" class="nav-btn" onclick="switchTab('ranking')">ランキング</button>
+    <button id="navBoard" class="nav-btn" onclick="switchTab('board')">掲示板</button>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
@@ -562,7 +560,8 @@ const htmlContent = `<!DOCTYPE html>
     const socket = io();
 
     let currentUserId = null;
-    let currentTab = 'game';
+    let currentTab = 'ranking';
+    let showRateRanking = false;
     let selectedTier = 'top';
     let latestData = null;
 
@@ -590,8 +589,7 @@ const htmlContent = `<!DOCTYPE html>
 
     function tickHold(now) {
       if (!holdStartTime) return;
-      const elapsed = now - holdStartTime;
-      const ratio = elapsed / HOLD_DURATION_MS;
+      const ratio = (now - holdStartTime) / HOLD_DURATION_MS;
       setRadialProgress(ratio);
       if (ratio >= 1) {
         holdCompleted = true;
@@ -619,28 +617,33 @@ const htmlContent = `<!DOCTYPE html>
 
     function switchTab(tab) {
       currentTab = tab;
-      ['game', 'account', 'ranking'].forEach(t => {
-        document.getElementById('nav' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === tab);
-        if (currentUserId === 'admin') {
-          document.getElementById('adminTab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('hidden', t !== tab);
-        } else {
-          document.getElementById('playerTab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('hidden', t !== tab);
-        }
+      ['ranking', 'game', 'account', 'board'].forEach(t => {
+        const cap = t[0].toUpperCase() + t.slice(1);
+        document.getElementById('nav' + cap).classList.toggle('active', t === tab);
+        document.getElementById('tab' + cap).classList.toggle('hidden', t !== tab);
       });
+    }
+
+    function toggleRankingMode() {
+      showRateRanking = !showRateRanking;
+      render();
     }
 
     function applyUserId(userId) {
       currentUserId = userId;
       localStorage.setItem(STORAGE_KEY, userId);
       document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('mainView').classList.remove('hidden');
       document.getElementById('bottomNav').classList.remove('hidden');
-      if (userId === 'admin') {
-        document.getElementById('playerView').classList.add('hidden');
-        document.getElementById('adminView').classList.remove('hidden');
-      } else {
-        document.getElementById('adminView').classList.add('hidden');
-        document.getElementById('playerView').classList.remove('hidden');
-        document.getElementById('displayUserId').textContent = userId;
+      document.getElementById('displayUserId').textContent = userId;
+
+      const isAdmin = userId === 'admin';
+      document.getElementById('adminGameSection').classList.toggle('hidden', !isAdmin);
+      document.getElementById('playerGameSection').classList.toggle('hidden', isAdmin);
+      document.getElementById('displayNameSection').classList.toggle('hidden', isAdmin);
+      document.getElementById('playerRateRow').classList.toggle('hidden', isAdmin);
+
+      if (!isAdmin) {
         socket.emit('registerPlayer', userId);
       }
       switchTab(currentTab);
@@ -657,8 +660,7 @@ const htmlContent = `<!DOCTYPE html>
       stopHold(true);
       localStorage.removeItem(STORAGE_KEY);
       currentUserId = null;
-      document.getElementById('adminView').classList.add('hidden');
-      document.getElementById('playerView').classList.add('hidden');
+      document.getElementById('mainView').classList.add('hidden');
       document.getElementById('bottomNav').classList.add('hidden');
       document.getElementById('userIdInput').value = '';
       document.getElementById('loginView').classList.remove('hidden');
@@ -749,14 +751,22 @@ const htmlContent = `<!DOCTYPE html>
       setSaveButtonSaved(true);
     }
 
-    function buildPointRankingTable(players, isAdmin) {
+    function postBoard() {
+      const input = document.getElementById('boardInput');
+      const body = input.value.trim();
+      if (!body) return;
+      socket.emit('postBoard', body);
+      input.value = '';
+    }
+
+    function buildSeasonRankingTable(players, isAdmin) {
       if (!players || players.length === 0) return '<p class="sub">データがありません</p>';
-      let html = '<table><tr><th>#</th><th>ユーザー</th><th class="num">pt</th><th class="num">最下位差</th>';
+      let html = '<table><tr><th>#</th><th>ユーザー</th><th class="num">pt</th>';
       if (isAdmin) html += '<th class="num">BAN</th>';
       html += '</tr>';
       players.forEach((p, idx) => {
         const namePart = escapeHtml(p.display_name) + (isAdmin ? \`<span class="id-tag">(\${escapeHtml(p.user_id)})</span>\` : '');
-        html += \`<tr><td>\${idx + 1}</td><td>\${namePart}</td><td class="num">\${p.points}</td><td class="num neg">\${p.deficit_from_lowest}</td>\`;
+        html += \`<tr><td>\${idx + 1}</td><td>\${namePart}</td><td class="num">\${p.points}</td>\`;
         if (isAdmin) {
           html += \`<td class="num"><button class="ban-btn" onclick="banUser('\${escapeJs(p.user_id)}','\${escapeJs(p.display_name)}')">BAN</button></td>\`;
         }
@@ -766,12 +776,12 @@ const htmlContent = `<!DOCTYPE html>
       return html;
     }
 
-    function buildEloRankingTable(list, isAdmin) {
+    function buildRateRankingTable(list, isAdmin) {
       if (!list || list.length === 0) return '<p class="sub">データがありません</p>';
-      let html = '<table><tr><th>#</th><th>ユーザー</th><th class="num">ランク</th><th class="num">ELO</th></tr>';
+      let html = '<table><tr><th>#</th><th>ユーザー</th><th class="num">レート</th></tr>';
       list.forEach((p, idx) => {
         const namePart = escapeHtml(p.display_name) + (isAdmin ? \`<span class="id-tag">(\${escapeHtml(p.user_id)})</span>\` : '');
-        html += \`<tr><td>\${idx + 1}</td><td>\${namePart}</td><td class="num">\${p.rank_tier}</td><td class="num">\${p.elo}</td></tr>\`;
+        html += \`<tr><td>\${idx + 1}</td><td>\${namePart}</td><td class="num">\${p.elo}</td></tr>\`;
       });
       html += '</table>';
       return html;
@@ -786,17 +796,28 @@ const htmlContent = `<!DOCTYPE html>
 
     function render() {
       if (!latestData) return;
-      const { season, players, eloRanking, gameState, previewDelta } = latestData;
-      document.getElementById('seasonLabel').textContent = \`\${season.seasonLabel} / 残\${season.remainingDays}日\`;
-
+      const { season, players, rateRanking, posts, gameState, previewDelta } = latestData;
       const isAdmin = currentUserId === 'admin';
-      document.getElementById('adminRanking').innerHTML = buildPointRankingTable(players, true);
-      document.getElementById('playerRanking').innerHTML = buildPointRankingTable(players, false);
-      document.getElementById('adminEloRanking').innerHTML = buildEloRankingTable(eloRanking, true);
-      document.getElementById('playerEloRanking').innerHTML = buildEloRankingTable(eloRanking, false);
+
+      document.getElementById('seasonLabel').textContent = \`\${season.seasonLabel} / 残\${season.remainingDays}日\`;
+      document.getElementById('rankingTitle').textContent = showRateRanking ? 'レートランキング' : 'シーズンランキング';
+      document.getElementById('toggleRankingBtn').textContent = showRateRanking ? 'シーズンランキングを見る' : 'レートランキングを見る';
+      document.getElementById('rankingContainer').innerHTML = showRateRanking
+        ? buildRateRankingTable(rateRanking, isAdmin)
+        : buildSeasonRankingTable(players, isAdmin);
+
+      // 掲示板
+      if (!posts || posts.length === 0) {
+        document.getElementById('boardList').innerHTML = '<p class="sub">まだ投稿がありません</p>';
+      } else {
+        document.getElementById('boardList').innerHTML = posts.map(p => {
+          const dt = new Date(p.created_at).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+          return \`<div class="post-item"><div class="post-meta">匿名 · \${dt}</div><div class="post-body">\${escapeHtml(p.body)}</div></div>\`;
+        }).join('');
+      }
 
       if (isAdmin) {
-        document.getElementById('topRankPill').textContent = 'RANK ADMIN';
+        document.getElementById('topRatePill').textContent = 'レート ADMIN';
         document.getElementById('adminStartWrap').classList.toggle('hidden', gameState.isActive);
         document.getElementById('adminActiveWrap').classList.toggle('hidden', !gameState.isActive);
         if (gameState.isActive) {
@@ -821,19 +842,17 @@ const htmlContent = `<!DOCTYPE html>
       } else if (currentUserId) {
         const me = players.find(p => p.user_id === currentUserId);
         const elo = me ? me.elo : 1200;
-        const tier = me ? me.rank_tier : 'C';
-        document.getElementById('topRankPill').textContent = \`RANK \${tier} (\${elo})\`;
-        document.getElementById('displayElo').textContent = elo;
-        document.getElementById('displayRankTier').textContent = tier;
+        document.getElementById('topRatePill').textContent = \`レート \${elo}\`;
+        document.getElementById('displayRate').textContent = elo;
         const nameInput = document.getElementById('displayNameInput');
         if (me && document.activeElement !== nameInput) nameInput.value = me.display_name;
 
         const btn = document.getElementById('questCircleBtn');
         if (gameState.isActive) {
           const doneCount = Object.keys(gameState.inputs).length;
-          btn.textContent = '2秒長押しで参加';
+          btn.textContent = '参加';
           btn.classList.remove('disabled');
-          document.getElementById('questSubInfo').textContent = \`入力済: \${doneCount}/\${gameState.playerCount}人 / 場のサイコロ: \${gameState.fieldDice} / 最下位差: \${me ? me.deficit_from_lowest : 0}\`;
+          document.getElementById('questSubInfo').textContent = \`入力済: \${doneCount}/\${gameState.playerCount}人 / 場のサイコロ: \${gameState.fieldDice}\`;
         } else {
           stopHold(true);
           btn.textContent = 'ゲームが開始していません';
@@ -856,7 +875,7 @@ const htmlContent = `<!DOCTYPE html>
     });
     socket.on('roundEnded', ({ autoFinished }) => {
       if (autoFinished) {
-        alert('全員の入力が完了したため、ラウンドを終了しELOを更新しました。');
+        alert('全員の入力が完了したため、ラウンドを終了しレートを更新しました。');
       }
     });
     socket.on('stateUpdate', data => {
@@ -908,6 +927,16 @@ io.on('connection', socket => {
       broadcastState();
       checkAutoFinish();
     });
+  });
+
+  socket.on('postBoard', body => {
+    const trimmed = String(body || '').trim();
+    if (!trimmed) return;
+    db.run(
+      `INSERT INTO board_posts (body, created_at) VALUES (?, ?)`,
+      [trimmed.slice(0, 500), Date.now()],
+      () => broadcastState()
+    );
   });
 
   socket.on('startGame', ({ playerCount, fieldDice }) => {
