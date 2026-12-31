@@ -178,7 +178,7 @@ const htmlContent = `<!DOCTYPE html>
   <!-- ログイン画面 -->
   <div id="loginView" class="card">
     <label for="usernameInput">ユーザーネーム</label>
-    <input type="text" id="usernameInput" placeholder="名前を入力 (管理者は admin)">
+    <input type="text" id="usernameInput" placeholder="名前を入力 ">
     <button onclick="login()">入室</button>
   </div>
 
