@@ -9,7 +9,7 @@ const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const EPOCH_MS = Date.UTC(2026, 0, 5, 0, 0, 0); // 月曜起算の基準
+const EPOCH_MS = Date.UTC(2027, 0, 1, 0, 0, 0);
 
 const db = new sqlite3.Database('./game.db');
 db.serialize(() => {
@@ -28,17 +28,18 @@ db.serialize(() => {
 let gameState = {
   isActive: false,
   playerCount: 0,
-  fieldDice: 1,
-  // inputs: { [userId]: { tier: 'top'|'mid'|'low'|'last', b: number|null, c: number|null } }
+  fieldDice: 0,
   inputs: {}
 };
 
+let isFinalizing = false;
+
 function getCurrentSeasonInfo(nowMs = Date.now()) {
   const diff = Math.max(0, nowMs - EPOCH_MS);
-  const seasonIndex = Math.floor(diff / WEEK_MS) + 1;
-  const nextResetMs = EPOCH_MS + seasonIndex * WEEK_MS;
+  const seasonNumber = Math.floor(diff / WEEK_MS) + 1;
+  const nextResetMs = EPOCH_MS + seasonNumber * WEEK_MS;
   const remainingDays = Math.max(1, Math.ceil((nextResetMs - nowMs) / (24 * 60 * 60 * 1000)));
-  return { seasonId: `S${seasonIndex}`, seasonIndex, remainingDays };
+  return { seasonNumber, seasonLabel: `シーズン${seasonNumber}`, remainingDays };
 }
 
 function getRankTier(elo) {
@@ -105,16 +106,17 @@ function calculateDeltaMap() {
   return deltaMap;
 }
 
-function computeEloUpdates(rows) {
-  if (rows.length < 2) return [];
-  const sorted = [...rows].sort((a, b) => b.points - a.points);
+function computeMatchEloUpdates(rows, deltaMap) {
+  const participants = rows.filter(r => Object.prototype.hasOwnProperty.call(deltaMap, r.user_id));
+  if (participants.length < 2) return [];
+  const sorted = [...participants].sort((a, b) => (deltaMap[b.user_id] ?? 0) - (deltaMap[a.user_id] ?? 0));
   const n = sorted.length;
   const K = 32;
   const updates = [];
 
   for (let i = 0; i < n; i++) {
     const p = sorted[i];
-    const actual = n === 1 ? 0.5 : 1 - i / (n - 1);
+    const actual = 1 - i / (n - 1);
     let expectedSum = 0;
     for (let j = 0; j < n; j++) {
       if (i === j) continue;
@@ -129,38 +131,26 @@ function computeEloUpdates(rows) {
 
 function checkAndRotateSeason(callback) {
   const current = getCurrentSeasonInfo();
-  db.get(`SELECT value FROM meta WHERE key = 'season_id'`, [], (err, row) => {
+  const currentKey = String(current.seasonNumber);
+  db.get(`SELECT value FROM meta WHERE key = 'season_number'`, [], (err, row) => {
     if (err) return callback(err);
     if (!row) {
       return db.run(
-        `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_id', ?)`,
-        [current.seasonId],
+        `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_number', ?)`,
+        [currentKey],
         () => callback(null, current)
       );
     }
-    if (row.value === current.seasonId) {
+    if (row.value === currentKey) {
       return callback(null, current);
     }
 
-    // シーズン更新：最終結果からELO計算 → ポイントリセット
-    db.all(`SELECT user_id, points, elo FROM players`, [], (qErr, players) => {
-      if (qErr) return callback(qErr);
-      const eloUpdates = computeEloUpdates(players || []);
-      db.serialize(() => {
-        const stmt = db.prepare(`UPDATE players SET elo = ?, points = 0 WHERE user_id = ?`);
-        for (const u of eloUpdates) {
-          stmt.run(u.elo, u.user_id);
-        }
-        stmt.finalize(() => {
-          db.run(`UPDATE players SET points = 0`, [], () => {
-            db.run(
-              `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_id', ?)`,
-              [current.seasonId],
-              () => callback(null, current)
-            );
-          });
-        });
-      });
+    db.run(`UPDATE players SET points = 0`, [], () => {
+      db.run(
+        `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_number', ?)`,
+        [currentKey],
+        () => callback(null, current)
+      );
     });
   });
 }
@@ -201,7 +191,7 @@ function getEffectivePlayers(rows, deltaMap) {
   list.sort((a, b) => b.points - a.points || a.display_name.localeCompare(b.display_name, 'ja'));
   const lowestPoints = list.length > 0 ? Math.min(...list.map(p => p.points)) : 0;
   for (const p of list) {
-    p.deficit_from_lowest = lowestPoints - p.points; // 最下位との差（マイナス表記用）
+    p.deficit_from_lowest = lowestPoints - p.points;
   }
 
   const eloRanking = [...list].sort((a, b) => b.elo - a.elo || a.display_name.localeCompare(b.display_name, 'ja'));
@@ -225,6 +215,50 @@ function broadcastState() {
       });
     });
   });
+}
+
+function finalizeRound(autoFinished = false, callback) {
+  if (!gameState.isActive || isFinalizing) {
+    if (callback) callback();
+    return;
+  }
+  isFinalizing = true;
+  const deltaMap = calculateDeltaMap();
+
+  db.all(`SELECT user_id, points, elo FROM players`, [], (err, rows) => {
+    if (err) {
+      isFinalizing = false;
+      if (callback) callback();
+      return;
+    }
+    const eloUpdates = computeMatchEloUpdates(rows || [], deltaMap);
+    const eloMap = new Map(eloUpdates.map(u => [u.user_id, u.elo]));
+
+    db.serialize(() => {
+      const stmt = db.prepare(`UPDATE players SET points = points + ?, elo = ? WHERE user_id = ?`);
+      for (const r of rows || []) {
+        const delta = deltaMap[r.user_id] ?? 0;
+        const nextElo = eloMap.has(r.user_id) ? eloMap.get(r.user_id) : r.elo;
+        stmt.run(delta, nextElo, r.user_id);
+      }
+      stmt.finalize(() => {
+        gameState.isActive = false;
+        gameState.inputs = {};
+        isFinalizing = false;
+        io.emit('roundEnded', { autoFinished });
+        broadcastState();
+        if (callback) callback();
+      });
+    });
+  });
+}
+
+function checkAutoFinish() {
+  const targetCount = Number(gameState.playerCount) || 0;
+  const inputCount = Object.keys(gameState.inputs).length;
+  if (gameState.isActive && targetCount >= 2 && inputCount >= targetCount) {
+    finalizeRound(true);
+  }
 }
 
 const htmlContent = `<!DOCTYPE html>
@@ -316,24 +350,54 @@ const htmlContent = `<!DOCTYPE html>
   .tier-btn { margin-top: 0; background: var(--card-2); border: 1px solid var(--border); }
   .tier-btn.active { background: var(--accent); border-color: #8b96ff; }
   .quest-wrap { display: flex; flex-direction: column; align-items: center; padding: 18px 0; }
-  .quest-circle {
-    width: 136px;
-    height: 136px;
-    border-radius: 50%;
-    margin-top: 0;
-    background: var(--success);
-    border: 5px solid #38c172;
-    font-size: 1.15rem;
+  .radial-btn-wrap {
+    position: relative;
+    width: 152px;
+    height: 152px;
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  .radial-svg {
+    position: absolute;
+    inset: 0;
+    width: 152px;
+    height: 152px;
+    transform: rotate(-90deg);
+    pointer-events: none;
+  }
+  .radial-track {
+    fill: none;
+    stroke: #3f4147;
+    stroke-width: 8;
+  }
+  .radial-progress {
+    fill: none;
+    stroke: #38c172;
+    stroke-width: 8;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.04s linear;
+  }
+  .quest-circle {
+    width: 132px;
+    height: 132px;
+    border-radius: 50%;
+    margin-top: 0;
+    background: var(--success);
+    font-size: 1.05rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 8px;
+    z-index: 1;
   }
   .quest-circle.disabled {
     background: #2b2d31;
-    border-color: #3f4147;
     color: #6d727b;
-    box-shadow: none;
     cursor: not-allowed;
   }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }
@@ -367,7 +431,7 @@ const htmlContent = `<!DOCTYPE html>
 <body>
   <div class="top-bar">
     <div id="topRankPill" class="rank-pill">RANK -</div>
-    <div id="seasonLabel" class="season-meta">S1 / 残7日</div>
+    <div id="seasonLabel" class="season-meta">シーズン1 / 残7日</div>
   </div>
 
   <div class="content">
@@ -384,11 +448,11 @@ const htmlContent = `<!DOCTYPE html>
           <div class="row">
             <div>
               <label>参加人数</label>
-              <input type="number" id="adminPlayerCount" min="2" value="4" onchange="updateAdminSettings()">
+              <input type="number" id="adminPlayerCount" min="2" onchange="updateAdminSettings()">
             </div>
             <div>
               <label>場のサイコロ</label>
-              <input type="number" id="adminFieldDice" min="1" value="1" onchange="updateAdminSettings()">
+              <input type="number" id="adminFieldDice" min="1" onchange="updateAdminSettings()">
             </div>
           </div>
           <div id="adminStartWrap">
@@ -428,7 +492,13 @@ const htmlContent = `<!DOCTYPE html>
     <div id="playerView" class="hidden">
       <div id="playerTabGame">
         <div class="card quest-wrap">
-          <button id="questCircleBtn" class="quest-circle disabled" onclick="onQuestButtonClick()">ゲームが開始していません</button>
+          <div class="radial-btn-wrap">
+            <svg class="radial-svg" viewBox="0 0 152 152">
+              <circle class="radial-track" cx="76" cy="76" r="68"></circle>
+              <circle id="radialCircle" class="radial-progress" cx="76" cy="76" r="68"></circle>
+            </svg>
+            <button id="questCircleBtn" class="quest-circle disabled">ゲームが開始していません</button>
+          </div>
           <p id="questSubInfo" class="sub"></p>
         </div>
 
@@ -446,7 +516,7 @@ const htmlContent = `<!DOCTYPE html>
             <input type="number" id="inputB" min="0" oninput="resetSaveButton()">
             <label>サイコロの目</label>
             <input type="number" id="inputC" min="1" oninput="resetSaveButton()">
-            <button id="saveBtn" onclick="submitInput()">保存</button>
+            <button id="saveBtn" onclick="submitInput()">決定</button>
           </div>
         </div>
       </div>
@@ -487,11 +557,65 @@ const htmlContent = `<!DOCTYPE html>
   <script src="/socket.io/socket.io.js"></script>
   <script>
     const STORAGE_KEY = 'daifugo2_user_id';
+    const HOLD_DURATION_MS = 2000;
+    const CIRCLE_CIRCUMFERENCE = 2 * Math.PI * 68;
     const socket = io();
+
     let currentUserId = null;
     let currentTab = 'game';
     let selectedTier = 'top';
     let latestData = null;
+
+    let holdStartTime = null;
+    let holdRafId = null;
+    let holdCompleted = false;
+
+    const radialCircle = document.getElementById('radialCircle');
+    radialCircle.style.strokeDasharray = CIRCLE_CIRCUMFERENCE;
+    radialCircle.style.strokeDashoffset = CIRCLE_CIRCUMFERENCE;
+
+    function setRadialProgress(ratio) {
+      const clamped = Math.max(0, Math.min(1, ratio));
+      radialCircle.style.strokeDashoffset = CIRCLE_CIRCUMFERENCE * (1 - clamped);
+    }
+
+    function stopHold(reset = true) {
+      if (holdRafId) {
+        cancelAnimationFrame(holdRafId);
+        holdRafId = null;
+      }
+      holdStartTime = null;
+      if (reset) setRadialProgress(0);
+    }
+
+    function tickHold(now) {
+      if (!holdStartTime) return;
+      const elapsed = now - holdStartTime;
+      const ratio = elapsed / HOLD_DURATION_MS;
+      setRadialProgress(ratio);
+      if (ratio >= 1) {
+        holdCompleted = true;
+        stopHold(false);
+        openPlayerInputForm();
+        setTimeout(() => setRadialProgress(0), 300);
+        return;
+      }
+      holdRafId = requestAnimationFrame(tickHold);
+    }
+
+    function startHold(e) {
+      if (!latestData || !latestData.gameState.isActive) return;
+      e.preventDefault();
+      holdCompleted = false;
+      holdStartTime = performance.now();
+      holdRafId = requestAnimationFrame(tickHold);
+    }
+
+    const questBtn = document.getElementById('questCircleBtn');
+    questBtn.addEventListener('pointerdown', startHold);
+    questBtn.addEventListener('pointerup', () => stopHold(!holdCompleted));
+    questBtn.addEventListener('pointerleave', () => stopHold(!holdCompleted));
+    questBtn.addEventListener('pointercancel', () => stopHold(true));
 
     function switchTab(tab) {
       currentTab = tab;
@@ -530,6 +654,7 @@ const htmlContent = `<!DOCTYPE html>
     }
 
     function logout() {
+      stopHold(true);
       localStorage.removeItem(STORAGE_KEY);
       currentUserId = null;
       document.getElementById('adminView').classList.add('hidden');
@@ -554,7 +679,7 @@ const htmlContent = `<!DOCTYPE html>
     function startGame() {
       const count = Number(document.getElementById('adminPlayerCount').value);
       const fieldDice = Number(document.getElementById('adminFieldDice').value);
-      if (count < 2) return alert('参加人数は2人以上にしてください');
+      if (count < 2 || !fieldDice) return alert('参加人数（2以上）と場のサイコロを入力してください');
       socket.emit('startGame', { playerCount: count, fieldDice });
     }
 
@@ -576,7 +701,7 @@ const htmlContent = `<!DOCTYPE html>
       socket.emit('cancelGame');
     }
 
-    function onQuestButtonClick() {
+    function openPlayerInputForm() {
       if (!latestData || !latestData.gameState.isActive) return;
       const card = document.getElementById('playerInputCard');
       card.classList.remove('hidden');
@@ -608,7 +733,7 @@ const htmlContent = `<!DOCTYPE html>
 
     function setSaveButtonSaved(saved) {
       const btn = document.getElementById('saveBtn');
-      btn.textContent = saved ? '変更' : '保存';
+      btn.textContent = saved ? '変更' : '決定';
       btn.classList.toggle('danger', saved);
     }
 
@@ -662,7 +787,7 @@ const htmlContent = `<!DOCTYPE html>
     function render() {
       if (!latestData) return;
       const { season, players, eloRanking, gameState, previewDelta } = latestData;
-      document.getElementById('seasonLabel').textContent = \`\${season.seasonId} / 残\${season.remainingDays}日\`;
+      document.getElementById('seasonLabel').textContent = \`\${season.seasonLabel} / 残\${season.remainingDays}日\`;
 
       const isAdmin = currentUserId === 'admin';
       document.getElementById('adminRanking').innerHTML = buildPointRankingTable(players, true);
@@ -675,8 +800,8 @@ const htmlContent = `<!DOCTYPE html>
         document.getElementById('adminStartWrap').classList.toggle('hidden', gameState.isActive);
         document.getElementById('adminActiveWrap').classList.toggle('hidden', !gameState.isActive);
         if (gameState.isActive) {
-          if (document.activeElement.id !== 'adminPlayerCount') document.getElementById('adminPlayerCount').value = gameState.playerCount;
-          if (document.activeElement.id !== 'adminFieldDice') document.getElementById('adminFieldDice').value = gameState.fieldDice;
+          if (document.activeElement.id !== 'adminPlayerCount') document.getElementById('adminPlayerCount').value = gameState.playerCount || '';
+          if (document.activeElement.id !== 'adminFieldDice') document.getElementById('adminFieldDice').value = gameState.fieldDice || '';
         }
         const keys = Object.keys(gameState.inputs);
         if (keys.length === 0) {
@@ -705,10 +830,12 @@ const htmlContent = `<!DOCTYPE html>
 
         const btn = document.getElementById('questCircleBtn');
         if (gameState.isActive) {
-          btn.textContent = '参加';
+          const doneCount = Object.keys(gameState.inputs).length;
+          btn.textContent = '2秒長押しで参加';
           btn.classList.remove('disabled');
-          document.getElementById('questSubInfo').textContent = \`参加人数: \${gameState.playerCount}人 / 場のサイコロ: \${gameState.fieldDice} / 最下位差: \${me ? me.deficit_from_lowest : 0}\`;
+          document.getElementById('questSubInfo').textContent = \`入力済: \${doneCount}/\${gameState.playerCount}人 / 場のサイコロ: \${gameState.fieldDice} / 最下位差: \${me ? me.deficit_from_lowest : 0}\`;
         } else {
+          stopHold(true);
           btn.textContent = 'ゲームが開始していません';
           btn.classList.add('disabled');
           document.getElementById('questSubInfo').textContent = '';
@@ -725,6 +852,11 @@ const htmlContent = `<!DOCTYPE html>
       if (currentUserId && currentUserId === bannedId) {
         alert('BANされました');
         logout();
+      }
+    });
+    socket.on('roundEnded', ({ autoFinished }) => {
+      if (autoFinished) {
+        alert('全員の入力が完了したため、ラウンドを終了しELOを更新しました。');
       }
     });
     socket.on('stateUpdate', data => {
@@ -774,6 +906,7 @@ io.on('connection', socket => {
       delete gameState.inputs[userId];
       io.emit('userBanned', userId);
       broadcastState();
+      checkAutoFinish();
     });
   });
 
@@ -790,6 +923,7 @@ io.on('connection', socket => {
     gameState.playerCount = Number(playerCount) || gameState.playerCount;
     gameState.fieldDice = Number(fieldDice) || gameState.fieldDice;
     broadcastState();
+    checkAutoFinish();
   });
 
   socket.on('submitInput', ({ userId, tier, b, c }) => {
@@ -800,22 +934,11 @@ io.on('connection', socket => {
       c: tier === 'top' || tier === 'low' ? Number(c) : 0
     };
     broadcastState();
+    checkAutoFinish();
   });
 
   socket.on('finalizeGame', () => {
-    if (!gameState.isActive) return;
-    const deltaMap = calculateDeltaMap();
-    db.serialize(() => {
-      const stmt = db.prepare(`UPDATE players SET points = points + ? WHERE user_id = ?`);
-      for (const [userId, delta] of Object.entries(deltaMap)) {
-        stmt.run(delta, userId);
-      }
-      stmt.finalize(() => {
-        gameState.isActive = false;
-        gameState.inputs = {};
-        broadcastState();
-      });
-    });
+    finalizeRound(false);
   });
 
   socket.on('cancelGame', () => {
