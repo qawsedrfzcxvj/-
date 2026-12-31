@@ -20,7 +20,6 @@ db.serialize(() => {
     elo INTEGER DEFAULT 1200,
     coins INTEGER DEFAULT 0
   )`);
-  // 既存DBへの後方互換用
   db.run(`ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 0`, () => {});
 
   db.run(`CREATE TABLE IF NOT EXISTS meta (
@@ -34,7 +33,6 @@ db.serialize(() => {
     body TEXT NOT NULL,
     created_at INTEGER NOT NULL
   )`);
-  // 既存DBへの後方互換用
   db.run(`ALTER TABLE board_posts ADD COLUMN author_name TEXT NOT NULL DEFAULT 'カードゲーマー'`, () => {});
 });
 
@@ -167,7 +165,8 @@ function getEffectivePlayers(rows, deltaMap) {
       coins: Number(r.coins) || 0,
       base_points: basePoints,
       delta,
-      points: basePoints + delta
+      points: basePoints + delta,
+      overall_rank: null
     });
   }
 
@@ -180,14 +179,19 @@ function getEffectivePlayers(rows, deltaMap) {
         coins: 0,
         base_points: 0,
         delta: Number(delta) || 0,
-        points: Number(delta) || 0
+        points: Number(delta) || 0,
+        overall_rank: null
       });
     }
   }
 
-  const list = Array.from(map.values());
-  list.sort((a, b) => b.points - a.points || a.display_name.localeCompare(b.display_name, 'ja'));
-  const rateRanking = [...list].sort((a, b) => b.elo - a.elo || a.display_name.localeCompare(b.display_name, 'ja'));
+  const all = Array.from(map.values());
+  const rateRanking = [...all].sort((a, b) => b.elo - a.elo || a.display_name.localeCompare(b.display_name, 'ja'));
+  rateRanking.forEach((p, idx) => {
+    p.overall_rank = idx + 1;
+  });
+
+  const list = [...all].sort((a, b) => b.points - a.points || a.display_name.localeCompare(b.display_name, 'ja'));
   return { list, rateRanking };
 }
 
@@ -276,6 +280,9 @@ const htmlContent = `<!DOCTYPE html>
     --danger: #da373c;
     --success: #23a559;
     --border: #3f4147;
+    --gold: #facc15;
+    --silver: #cbd5e1;
+    --bronze: #d97706;
   }
   * {
     box-sizing: border-box;
@@ -283,9 +290,7 @@ const htmlContent = `<!DOCTYPE html>
     padding: 0;
     -webkit-tap-highlight-color: transparent;
   }
-  button, a, input, textarea {
-    outline: none;
-  }
+  button, a, input, textarea { outline: none; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     background: var(--bg);
@@ -405,14 +410,66 @@ const htmlContent = `<!DOCTYPE html>
     color: #6d727b;
     cursor: not-allowed;
   }
-  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }
-  th, td { padding: 8px 4px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { color: var(--muted); font-weight: normal; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+  /* フォルダ風タブ（画像スタイル準拠） */
+  .folder-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 0;
+    align-items: flex-end;
+  }
+  .folder-tab {
+    width: auto;
+    flex: 1;
+    margin-top: 0;
+    padding: 10px 12px;
+    font-size: 0.9rem;
+    font-weight: bold;
+    border-radius: 8px 8px 0 0;
+    background: #202225;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    position: relative;
+    z-index: 1;
+  }
+  .folder-tab.active {
+    background: var(--card);
+    color: var(--text);
+    z-index: 3;
+    padding-bottom: 11px;
+    margin-bottom: -1px;
+  }
+  .folder-body {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 0 0 12px 12px;
+    padding: 16px;
+    position: relative;
+    z-index: 2;
+  }
+
+  table { width: 100%; border-collapse: separate; border-spacing: 0 6px; margin-top: 4px; font-size: 0.92rem; }
+  th { padding: 4px 8px; color: var(--muted); font-weight: normal; text-align: left; }
+  th.num { text-align: right; }
+  td {
+    padding: 10px 8px;
+    background: var(--card-2);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  td:first-child { border-left: 1px solid var(--border); border-radius: 8px 0 0 8px; width: 38px; }
+  td:last-child { border-right: 1px solid var(--border); border-radius: 0 8px 8px 0; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+  tr.frame-gold td { border-color: var(--gold); box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.35); }
+  tr.frame-silver td { border-color: var(--silver); box-shadow: inset 0 0 0 1px rgba(203, 213, 225, 0.3); }
+  tr.frame-bronze td { border-color: var(--bronze); box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.35); }
+
   .neg { color: #f87171; }
   .pos { color: #34d399; }
   .sub { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
-  .id-tag { color: var(--muted); font-size: 0.78rem; margin-left: 4px; }
+  .id-tag { color: var(--muted); font-size: 0.78rem; margin-left: 4px; font-weight: normal; }
   .post-item {
     background: var(--card-2);
     border: 1px solid var(--border);
@@ -456,19 +513,8 @@ const htmlContent = `<!DOCTYPE html>
     </div>
 
     <div id="mainView" class="hidden">
-      <!-- 1. ランキング -->
-      <div id="tabRanking">
-        <div class="card">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
-            <h2 id="rankingTitle" style="border:none; margin:0; padding:0;">シーズンランキング</h2>
-            <button id="toggleRankingBtn" class="secondary" style="width:auto; margin:0; padding:6px 12px; font-size:0.82rem;" onclick="toggleRankingMode()">レートランキングを見る</button>
-          </div>
-          <div id="rankingContainer"></div>
-        </div>
-      </div>
-
-      <!-- 2. ゲーム -->
-      <div id="tabGame" class="hidden">
+      <!-- 1. ゲーム -->
+      <div id="tabGame">
         <div id="adminGameSection" class="hidden">
           <div class="card">
             <h2>管理者コントロール</h2>
@@ -528,7 +574,7 @@ const htmlContent = `<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- 3. アカウント -->
+      <!-- 2. アカウント -->
       <div id="tabAccount" class="hidden">
         <div class="card">
           <h2>アカウント</h2>
@@ -543,6 +589,17 @@ const htmlContent = `<!DOCTYPE html>
             </div>
           </div>
           <button class="danger" onclick="logout()">ログアウト</button>
+        </div>
+      </div>
+
+      <!-- 3. ランキング（フォルダタブ風UI） -->
+      <div id="tabRanking" class="hidden">
+        <div class="folder-tabs">
+          <button type="button" id="folderSeason" class="folder-tab active" onclick="setRankingMode(false)">シーズンランキング</button>
+          <button type="button" id="folderTotal" class="folder-tab" onclick="setRankingMode(true)">累計ランキング</button>
+        </div>
+        <div class="folder-body">
+          <div id="rankingContainer"></div>
         </div>
       </div>
 
@@ -562,9 +619,9 @@ const htmlContent = `<!DOCTYPE html>
   </div>
 
   <div id="bottomNav" class="bottom-nav hidden">
-    <button id="navRanking" class="nav-btn active" onclick="switchTab('ranking')">ランキング</button>
-    <button id="navGame" class="nav-btn" onclick="switchTab('game')">ゲーム</button>
+    <button id="navGame" class="nav-btn active" onclick="switchTab('game')">ゲーム</button>
     <button id="navAccount" class="nav-btn" onclick="switchTab('account')">アカウント</button>
+    <button id="navRanking" class="nav-btn" onclick="switchTab('ranking')">ランキング</button>
     <button id="navBoard" class="nav-btn" onclick="switchTab('board')">掲示板</button>
   </div>
 
@@ -576,8 +633,8 @@ const htmlContent = `<!DOCTYPE html>
     const socket = io();
 
     let currentUserId = null;
-    let currentTab = 'ranking';
-    let showRateRanking = false;
+    let currentTab = 'game';
+    let showTotalRanking = false;
     let selectedTier = 'top';
     let hasJoinedCurrentRound = false;
     let latestData = null;
@@ -589,6 +646,25 @@ const htmlContent = `<!DOCTYPE html>
     const radialCircle = document.getElementById('radialCircle');
     radialCircle.style.strokeDasharray = CIRCLE_CIRCUMFERENCE;
     radialCircle.style.strokeDashoffset = CIRCLE_CIRCUMFERENCE;
+
+    function getRateColor(elo) {
+      const r = Number(elo) || 0;
+      if (r >= 1950) return '#f87171'; // 赤
+      if (r >= 1800) return '#fb923c'; // 橙
+      if (r >= 1650) return '#facc15'; // 黄
+      if (r >= 1500) return '#60a5fa'; // 青
+      if (r >= 1350) return '#38bdf8'; // 水
+      if (r >= 1200) return '#34d399'; // 緑
+      if (r >= 1100) return '#c08457'; // 茶
+      return '#9ca3af';                // 灰
+    }
+
+    function getFrameClass(overallRank) {
+      if (overallRank === 1) return 'frame-gold';
+      if (overallRank === 2) return 'frame-silver';
+      if (overallRank === 3) return 'frame-bronze';
+      return '';
+    }
 
     function setRadialProgress(ratio) {
       const clamped = Math.max(0, Math.min(1, ratio));
@@ -636,15 +712,17 @@ const htmlContent = `<!DOCTYPE html>
 
     function switchTab(tab) {
       currentTab = tab;
-      ['ranking', 'game', 'account', 'board'].forEach(t => {
+      ['game', 'account', 'ranking', 'board'].forEach(t => {
         const cap = t[0].toUpperCase() + t.slice(1);
         document.getElementById('nav' + cap).classList.toggle('active', t === tab);
         document.getElementById('tab' + cap).classList.toggle('hidden', t !== tab);
       });
     }
 
-    function toggleRankingMode() {
-      showRateRanking = !showRateRanking;
+    function setRankingMode(isTotal) {
+      showTotalRanking = isTotal;
+      document.getElementById('folderSeason').classList.toggle('active', !isTotal);
+      document.getElementById('folderTotal').classList.toggle('active', isTotal);
       render();
     }
 
@@ -788,8 +866,11 @@ const htmlContent = `<!DOCTYPE html>
       if (isAdmin) html += '<th class="num">BAN</th>';
       html += '</tr>';
       players.forEach((p, idx) => {
-        const namePart = escapeHtml(p.display_name) + (isAdmin ? \`<span class="id-tag">(\${escapeHtml(p.user_id)})</span>\` : '');
-        html += \`<tr><td>\${idx + 1}</td><td>\${namePart}</td><td class="num">\${p.points}</td>\`;
+        const frameCls = getFrameClass(p.overall_rank);
+        const color = getRateColor(p.elo);
+        const nameHtml = \`<span style="color:\${color}; font-weight:bold;">\${escapeHtml(p.display_name)}</span>\`;
+        const idHtml = isAdmin ? \`<span class="id-tag">(\${escapeHtml(p.user_id)})</span>\` : '';
+        html += \`<tr class="\${frameCls}"><td>\${idx + 1}</td><td>\${nameHtml}\${idHtml}</td><td class="num">\${p.points}</td>\`;
         if (isAdmin) {
           html += \`<td class="num"><button class="ban-btn" onclick="banUser('\${escapeJs(p.user_id)}','\${escapeJs(p.display_name)}')">BAN</button></td>\`;
         }
@@ -799,12 +880,15 @@ const htmlContent = `<!DOCTYPE html>
       return html;
     }
 
-    function buildRateRankingTable(list, isAdmin) {
+    function buildTotalRankingTable(list, isAdmin) {
       if (!list || list.length === 0) return '<p class="sub">データがありません</p>';
       let html = '<table><tr><th>#</th><th>ユーザー</th><th class="num">レート</th></tr>';
       list.forEach((p, idx) => {
-        const namePart = escapeHtml(p.display_name) + (isAdmin ? \`<span class="id-tag">(\${escapeHtml(p.user_id)})</span>\` : '');
-        html += \`<tr><td>\${idx + 1}</td><td>\${namePart}</td><td class="num">\${p.elo}</td></tr>\`;
+        const frameCls = getFrameClass(idx + 1);
+        const color = getRateColor(p.elo);
+        const nameHtml = \`<span style="color:\${color}; font-weight:bold;">\${escapeHtml(p.display_name)}</span>\`;
+        const idHtml = isAdmin ? \`<span class="id-tag">(\${escapeHtml(p.user_id)})</span>\` : '';
+        html += \`<tr class="\${frameCls}"><td>\${idx + 1}</td><td>\${nameHtml}\${idHtml}</td><td class="num">\${p.elo}</td></tr>\`;
       });
       html += '</table>';
       return html;
@@ -823,10 +907,8 @@ const htmlContent = `<!DOCTYPE html>
       const isAdmin = currentUserId === 'admin';
 
       document.getElementById('seasonLabel').textContent = \`\${season.seasonLabel} / 残\${season.remainingDays}日\`;
-      document.getElementById('rankingTitle').textContent = showRateRanking ? 'レートランキング' : 'シーズンランキング';
-      document.getElementById('toggleRankingBtn').textContent = showRateRanking ? 'シーズンランキングを見る' : 'レートランキングを見る';
-      document.getElementById('rankingContainer').innerHTML = showRateRanking
-        ? buildRateRankingTable(rateRanking, isAdmin)
+      document.getElementById('rankingContainer').innerHTML = showTotalRanking
+        ? buildTotalRankingTable(rateRanking, isAdmin)
         : buildSeasonRankingTable(players, isAdmin);
 
       // 掲示板
@@ -855,10 +937,11 @@ const htmlContent = `<!DOCTYPE html>
           let html = '<table><tr><th>ユーザー</th><th class="num">区分</th><th class="num">b</th><th class="num">c</th><th class="num">増減</th></tr>';
           keys.forEach(k => {
             const p = players.find(item => item.user_id === k);
+            const color = p ? getRateColor(p.elo) : '#f2f3f5';
             const v = gameState.inputs[k];
             const d = previewDelta[k] ?? 0;
             const cls = d > 0 ? 'pos' : (d < 0 ? 'neg' : '');
-            html += \`<tr><td>\${escapeHtml(p ? p.display_name : k)}<span class="id-tag">(\${escapeHtml(k)})</span></td><td class="num">\${v.tier}</td><td class="num">\${v.b ?? '-'}</td><td class="num">\${v.c ?? '-'}</td><td class="num \${cls}">\${d > 0 ? '+' : ''}\${d}</td></tr>\`;
+            html += \`<tr><td><span style="color:\${color}; font-weight:bold;">\${escapeHtml(p ? p.display_name : k)}</span><span class="id-tag">(\${escapeHtml(k)})</span></td><td class="num">\${v.tier}</td><td class="num">\${v.b ?? '-'}</td><td class="num">\${v.c ?? '-'}</td><td class="num \${cls}">\${d > 0 ? '+' : ''}\${d}</td></tr>\`;
           });
           html += '</table>';
           document.getElementById('adminInputsList').innerHTML = html;
@@ -867,7 +950,10 @@ const htmlContent = `<!DOCTYPE html>
         const me = players.find(p => p.user_id === currentUserId);
         const elo = me ? me.elo : 1200;
         const coins = me ? (me.coins || 0) : 0;
-        document.getElementById('topRatePill').textContent = \`レート \${elo}\`;
+        const myColor = getRateColor(elo);
+        const pill = document.getElementById('topRatePill');
+        pill.textContent = \`レート \${elo}\`;
+        pill.style.color = myColor;
         document.getElementById('displayRate').textContent = elo;
         document.getElementById('displayCoins').textContent = coins;
         const nameInput = document.getElementById('displayNameInput');
