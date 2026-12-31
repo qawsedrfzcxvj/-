@@ -25,6 +25,26 @@ let gameState = {
   inputs: {}
 };
 
+// 重複しない表示名を生成（例: カードゲーマー -> カードゲーマー2 -> カードゲーマー3）
+function getUniqueDisplayName(desiredName, excludeUserId, callback) {
+  db.all(`SELECT user_id, display_name FROM players`, [], (err, rows) => {
+    if (err) return callback(err);
+    const used = new Set(
+      rows
+        .filter(r => r.user_id !== excludeUserId)
+        .map(r => r.display_name)
+    );
+    if (!used.has(desiredName)) {
+      return callback(null, desiredName);
+    }
+    let num = 2;
+    while (used.has(`${desiredName}${num}`)) {
+      num++;
+    }
+    callback(null, `${desiredName}${num}`);
+  });
+}
+
 function calculateDeltaMap() {
   const N = Number(gameState.playerCount) || 0;
   const fieldDice = Number(gameState.fieldDice) || 0;
@@ -57,8 +77,10 @@ function calculateDeltaMap() {
     if (isOdd && a === mid) {
       delta = 0;
     } else if (a < half) {
-      delta = b * c + fieldDice;
+      // 上位: b * c * 場のサイコロ
+      delta = b * c * fieldDice;
     } else {
+      // 下位(最下位除く): -(自分以外のカード枚数合計 * c * 場のサイコロ)
       const otherCards = totalCardsAll - b;
       delta = -(otherCards * c * fieldDice);
     }
@@ -177,6 +199,13 @@ const htmlContent = `<!DOCTYPE html>
   button.success { background: var(--success); }
   button.danger { background: var(--danger); }
   button.secondary { background: #4b5563; }
+  button.ban-btn {
+    width: auto;
+    margin-top: 0;
+    padding: 4px 10px;
+    font-size: 0.8rem;
+    background: var(--danger);
+  }
   .row { display: flex; gap: 8px; }
   .row > * { flex: 1; }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.95rem; }
@@ -224,7 +253,6 @@ const htmlContent = `<!DOCTYPE html>
         <button class="success" onclick="finalizeGame()">点数を確定してラウンド終了</button>
         <button class="danger" onclick="cancelGame()">キャンセル</button>
       </div>
-      <button class="secondary" onclick="logout()">ログアウト</button>
     </div>
 
     <div class="card">
@@ -237,6 +265,8 @@ const htmlContent = `<!DOCTYPE html>
       <div class="sub">現時点の最下位の点数: <strong id="adminLowestPoints">0</strong> pt</div>
       <div id="adminRanking"></div>
     </div>
+
+    <button class="secondary" onclick="logout()">ログアウト</button>
   </div>
 
   <div id="playerView" class="hidden">
@@ -252,7 +282,6 @@ const htmlContent = `<!DOCTYPE html>
       <div id="joinBtnWrap" class="hidden">
         <button class="success" onclick="showInputForm()">ゲームに参加</button>
       </div>
-      <button class="danger" onclick="logout()">ログアウト</button>
     </div>
 
     <div id="playerInputCard" class="card hidden">
@@ -274,6 +303,8 @@ const htmlContent = `<!DOCTYPE html>
       <div class="sub">現時点の最下位の点数: <strong id="playerLowestPoints">0</strong> pt</div>
       <div id="playerRanking"></div>
     </div>
+
+    <button class="danger" onclick="logout()">ログアウト</button>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
@@ -312,6 +343,7 @@ const htmlContent = `<!DOCTYPE html>
       document.getElementById('playerView').classList.add('hidden');
       document.getElementById('playerInputCard').classList.add('hidden');
       document.getElementById('userIdInput').value = '';
+      document.getElementById('displayNameInput').value = '';
       document.getElementById('loginView').classList.remove('hidden');
     }
 
@@ -320,6 +352,11 @@ const htmlContent = `<!DOCTYPE html>
       const name = document.getElementById('displayNameInput').value.trim();
       if (!name) return alert('ユーザーネームを入力してください');
       socket.emit('updateDisplayName', { userId: currentUserId, displayName: name });
+    }
+
+    function banUser(userId, displayName) {
+      if (!confirm(displayName + ' のデータを消去（BAN）しますか？')) return;
+      socket.emit('banUser', userId);
     }
 
     function startGame() {
@@ -384,11 +421,19 @@ const htmlContent = `<!DOCTYPE html>
       setSaveButtonSaved(true);
     }
 
-    function buildRankingTable(players) {
+    function buildRankingTable(players, isAdmin) {
       if (!players || players.length === 0) return '<p style="color:#aaa;">まだデータがありません</p>';
-      let html = '<table><tr><th>#</th><th>ユーザーネーム</th><th class="num">pt</th></tr>';
+      let html = '<table><tr><th>#</th><th>ユーザーネーム</th><th class="num">pt</th>';
+      if (isAdmin) html += '<th class="num">操作</th>';
+      html += '</tr>';
       players.forEach((p, idx) => {
-        html += \`<tr><td>\${idx + 1}</td><td>\${escapeHtml(p.display_name)}</td><td class="num">\${p.points}</td></tr>\`;
+        html += \`<tr><td>\${idx + 1}</td><td>\${escapeHtml(p.display_name)}</td><td class="num">\${p.points}</td>\`;
+        if (isAdmin) {
+          const safeId = escapeJs(p.user_id);
+          const safeName = escapeJs(p.display_name);
+          html += \`<td class="num"><button class="ban-btn" onclick="banUser('\${safeId}', '\${safeName}')">BAN</button></td>\`;
+        }
+        html += '</tr>';
       });
       html += '</table>';
       return html;
@@ -400,13 +445,16 @@ const htmlContent = `<!DOCTYPE html>
       }[s]));
     }
 
+    function escapeJs(str) {
+      return String(str).replace(/\\\\/g, '\\\\\\\\').replace(/'/g, "\\\\'");
+    }
+
     function render() {
       if (!latestData) return;
       const { players, lowestPoints, gameState, previewDelta } = latestData;
 
-      const rankingHtml = buildRankingTable(players);
-      document.getElementById('adminRanking').innerHTML = rankingHtml;
-      document.getElementById('playerRanking').innerHTML = rankingHtml;
+      document.getElementById('adminRanking').innerHTML = buildRankingTable(players, true);
+      document.getElementById('playerRanking').innerHTML = buildRankingTable(players, false);
       document.getElementById('adminLowestPoints').textContent = lowestPoints ?? 0;
       document.getElementById('playerLowestPoints').textContent = lowestPoints ?? 0;
 
@@ -453,7 +501,7 @@ const htmlContent = `<!DOCTYPE html>
         const me = players.find(p => p.user_id === currentUserId);
         document.getElementById('displayMyPoints').textContent = me ? me.points : 0;
         const nameInput = document.getElementById('displayNameInput');
-        if (me && document.activeElement !== nameInput && !nameInput.value) {
+        if (me && document.activeElement !== nameInput) {
           nameInput.value = me.display_name;
         }
         const delta = me ? me.delta : 0;
@@ -484,6 +532,13 @@ const htmlContent = `<!DOCTYPE html>
       }
     });
 
+    socket.on('userBanned', (bannedId) => {
+      if (currentUserId && currentUserId === bannedId) {
+        alert('管理者によってデータが消去（BAN）されました');
+        logout();
+      }
+    });
+
     socket.on('stateUpdate', (data) => {
       latestData = data;
       render();
@@ -501,21 +556,42 @@ io.on('connection', (socket) => {
 
   socket.on('registerPlayer', (userId) => {
     if (!userId || userId === 'admin') return;
-    db.run(
-      `INSERT OR IGNORE INTO players (user_id, display_name, points) VALUES (?, ?, 0)`,
-      [userId, userId],
-      () => broadcastState()
-    );
+    db.get(`SELECT user_id FROM players WHERE user_id = ?`, [userId], (err, row) => {
+      if (err) return console.error(err);
+      if (row) {
+        return broadcastState();
+      }
+      getUniqueDisplayName('カードゲーマー', userId, (nameErr, uniqueName) => {
+        if (nameErr) return console.error(nameErr);
+        db.run(
+          `INSERT OR IGNORE INTO players (user_id, display_name, points) VALUES (?, ?, 0)`,
+          [userId, uniqueName],
+          () => broadcastState()
+        );
+      });
+    });
   });
 
   socket.on('updateDisplayName', ({ userId, displayName }) => {
     if (!userId || userId === 'admin' || !displayName) return;
-    db.run(
-      `INSERT INTO players (user_id, display_name, points) VALUES (?, ?, 0)
-       ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name`,
-      [userId, displayName],
-      () => broadcastState()
-    );
+    getUniqueDisplayName(displayName, userId, (nameErr, uniqueName) => {
+      if (nameErr) return console.error(nameErr);
+      db.run(
+        `INSERT INTO players (user_id, display_name, points) VALUES (?, ?, 0)
+         ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name`,
+        [userId, uniqueName],
+        () => broadcastState()
+      );
+    });
+  });
+
+  socket.on('banUser', (userId) => {
+    if (!userId || userId === 'admin') return;
+    db.run(`DELETE FROM players WHERE user_id = ?`, [userId], () => {
+      delete gameState.inputs[userId];
+      io.emit('userBanned', userId);
+      broadcastState();
+    });
   });
 
   socket.on('startGame', ({ playerCount, fieldDice }) => {
