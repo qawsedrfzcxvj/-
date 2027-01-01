@@ -1,41 +1,39 @@
 const express = require('express');
 const http = require('http');
-const path = require('path');
 const { Server } = require('socket.io');
-const sqlite3 = require('sqlite3').verbose();
+const { Pool } = require('pg');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'game.db');
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const EPOCH_MS = Date.UTC(2027, 0, 1, 0, 0, 0);
 
-const db = new sqlite3.Database(DB_PATH, (err) => {
-  if (err) {
-    console.error('SQLite open error:', err);
-  } else {
-    console.log('SQLite connected:', DB_PATH);
-  }
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
 });
 
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS players (
-    user_id TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    points INTEGER DEFAULT 0,
-    elo INTEGER DEFAULT 1200,
-    coins INTEGER DEFAULT 0
-  )`);
-  db.run(`ALTER TABLE players ADD COLUMN coins INTEGER DEFAULT 0`, () => {});
-
-  db.run(`CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  )`);
-});
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS players (
+      user_id TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      points INTEGER DEFAULT 0,
+      elo INTEGER DEFAULT 1200,
+      coins INTEGER DEFAULT 0
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+  `);
+  console.log('PostgreSQL connected and initialized');
+}
 
 let gameState = {
   isActive: false,
@@ -54,43 +52,35 @@ function getCurrentSeasonInfo(nowMs = Date.now()) {
   return { seasonNumber, seasonLabel: `シーズン${seasonNumber}`, remainingDays };
 }
 
-function getUniqueDisplayName(desiredName, excludeUserId, callback) {
-  db.all(`SELECT user_id, display_name FROM players`, [], (err, rows) => {
-    if (err) return callback(err);
-    const used = new Set(
-      rows.filter(r => r.user_id !== excludeUserId).map(r => r.display_name)
-    );
-    if (!used.has(desiredName)) return callback(null, desiredName);
-    let num = 2;
-    while (used.has(`${desiredName}${num}`)) num++;
-    callback(null, `${desiredName}${num}`);
-  });
+async function getUniqueDisplayName(desiredName, excludeUserId) {
+  const { rows } = await pool.query(`SELECT user_id, display_name FROM players`);
+  const used = new Set(
+    rows.filter(r => r.user_id !== excludeUserId).map(r => r.display_name)
+  );
+  if (!used.has(desiredName)) return desiredName;
+  let num = 2;
+  while (used.has(`${desiredName}${num}`)) num++;
+  return `${desiredName}${num}`;
 }
 
-function ensurePlayerExists(userId, callback) {
-  if (!userId || userId === 'admin') return callback ? callback() : undefined;
-  db.get(`SELECT user_id FROM players WHERE user_id = ?`, [userId], (err, row) => {
-    if (err || row) return callback ? callback(err) : undefined;
-    getUniqueDisplayName('カードゲーマー', userId, (nameErr, uniqueName) => {
-      if (nameErr) return callback ? callback(nameErr) : undefined;
-      db.run(
-        `INSERT OR IGNORE INTO players (user_id, display_name, points, elo, coins) VALUES (?, ?, 0, 1200, 0)`,
-        [userId, uniqueName],
-        (insErr) => (callback ? callback(insErr) : undefined)
-      );
-    });
-  });
+async function ensurePlayerExists(userId) {
+  if (!userId || userId === 'admin') return;
+  const { rows } = await pool.query(`SELECT user_id FROM players WHERE user_id = $1`, [userId]);
+  if (rows.length > 0) return;
+  const uniqueName = await getUniqueDisplayName('カードゲーマー', userId);
+  await pool.query(
+    `INSERT INTO players (user_id, display_name, points, elo, coins)
+     VALUES ($1, $2, 0, 1200, 0)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [userId, uniqueName]
+  );
 }
 
-function ensurePlayersExist(userIds, callback) {
+async function ensurePlayersExist(userIds) {
   const targets = [...new Set(userIds.filter(id => id && id !== 'admin'))];
-  if (targets.length === 0) return callback();
-  let idx = 0;
-  const next = () => {
-    if (idx >= targets.length) return callback();
-    ensurePlayerExists(targets[idx++], () => next());
-  };
-  next();
+  for (const id of targets) {
+    await ensurePlayerExists(id);
+  }
 }
 
 function calculateDeltaMap() {
@@ -155,29 +145,28 @@ function computeMatchEloUpdates(rows, deltaMap) {
   return updates;
 }
 
-function checkAndRotateSeason(callback) {
+async function checkAndRotateSeason() {
   const current = getCurrentSeasonInfo();
   const currentKey = String(current.seasonNumber);
-  db.get(`SELECT value FROM meta WHERE key = 'season_number'`, [], (err, row) => {
-    if (err) return callback(err);
-    if (!row) {
-      return db.run(
-        `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_number', ?)`,
-        [currentKey],
-        () => callback(null, current)
-      );
-    }
-    if (row.value === currentKey) {
-      return callback(null, current);
-    }
-    db.run(`UPDATE players SET points = 0`, [], () => {
-      db.run(
-        `INSERT OR REPLACE INTO meta (key, value) VALUES ('season_number', ?)`,
-        [currentKey],
-        () => callback(null, current)
-      );
-    });
-  });
+  const { rows } = await pool.query(`SELECT value FROM meta WHERE key = 'season_number'`);
+  if (rows.length === 0) {
+    await pool.query(
+      `INSERT INTO meta (key, value) VALUES ('season_number', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [currentKey]
+    );
+    return current;
+  }
+  if (rows[0].value === currentKey) {
+    return current;
+  }
+  await pool.query(`UPDATE players SET points = 0`);
+  await pool.query(
+    `INSERT INTO meta (key, value) VALUES ('season_number', $1)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [currentKey]
+  );
+  return current;
 }
 
 function getEffectivePlayers(rows, deltaMap) {
@@ -222,70 +211,62 @@ function getEffectivePlayers(rows, deltaMap) {
   return { list, rateRanking };
 }
 
-function broadcastState() {
-  checkAndRotateSeason((err, season) => {
-    if (err) return console.error(err);
-    db.all(`SELECT user_id, display_name, points, elo, coins FROM players`, [], (qErr, rows) => {
-      if (qErr) return console.error(qErr);
-      const previewDelta = calculateDeltaMap();
-      const { list: players, rateRanking } = getEffectivePlayers(rows || [], previewDelta);
-      io.emit('stateUpdate', {
-        season,
-        players,
-        rateRanking,
-        gameState,
-        previewDelta
-      });
+async function broadcastState() {
+  try {
+    const season = await checkAndRotateSeason();
+    const { rows } = await pool.query(`SELECT user_id, display_name, points, elo, coins FROM players`);
+    const previewDelta = calculateDeltaMap();
+    const { list: players, rateRanking } = getEffectivePlayers(rows, previewDelta);
+    io.emit('stateUpdate', {
+      season,
+      players,
+      rateRanking,
+      gameState,
+      previewDelta
     });
-  });
-}
-
-function finalizeRound(autoFinished = false, callback) {
-  if (!gameState.isActive || isFinalizing) {
-    if (callback) callback();
-    return;
+  } catch (err) {
+    console.error('broadcastState error:', err);
   }
-  isFinalizing = true;
-  const deltaMap = calculateDeltaMap();
-  const inputUserIds = Object.keys(deltaMap);
-
-  ensurePlayersExist(inputUserIds, () => {
-    db.all(`SELECT user_id, points, elo, coins FROM players`, [], (err, rows) => {
-      if (err) {
-        isFinalizing = false;
-        if (callback) callback();
-        return;
-      }
-      const eloUpdates = computeMatchEloUpdates(rows || [], deltaMap);
-      const eloMap = new Map(eloUpdates.map(u => [u.user_id, u.elo]));
-
-      db.serialize(() => {
-        const stmt = db.prepare(`UPDATE players SET points = points + ?, elo = ?, coins = coins + ? WHERE user_id = ?`);
-        for (const r of rows || []) {
-          const participated = Object.prototype.hasOwnProperty.call(deltaMap, r.user_id);
-          const delta = participated ? (Number(deltaMap[r.user_id]) || 0) : 0;
-          const coinGain = participated ? (delta > 0 ? delta + 500 : 500) : 0;
-          const nextElo = eloMap.has(r.user_id) ? eloMap.get(r.user_id) : r.elo;
-          stmt.run(delta, nextElo, coinGain, r.user_id);
-        }
-        stmt.finalize(() => {
-          gameState.isActive = false;
-          gameState.inputs = {};
-          isFinalizing = false;
-          io.emit('roundEnded', { autoFinished });
-          broadcastState();
-          if (callback) callback();
-        });
-      });
-    });
-  });
 }
 
-function checkAutoFinish() {
+async function finalizeRound(autoFinished = false) {
+  if (!gameState.isActive || isFinalizing) return;
+  isFinalizing = true;
+  try {
+    const deltaMap = calculateDeltaMap();
+    await ensurePlayersExist(Object.keys(deltaMap));
+    const { rows } = await pool.query(`SELECT user_id, points, elo, coins FROM players`);
+    const eloUpdates = computeMatchEloUpdates(rows, deltaMap);
+    const eloMap = new Map(eloUpdates.map(u => [u.user_id, u.elo]));
+
+    for (const r of rows) {
+      const participated = Object.prototype.hasOwnProperty.call(deltaMap, r.user_id);
+      if (!participated) continue;
+      const delta = Number(deltaMap[r.user_id]) || 0;
+      const coinGain = delta > 0 ? delta + 500 : 500;
+      const nextElo = eloMap.has(r.user_id) ? eloMap.get(r.user_id) : r.elo;
+      await pool.query(
+        `UPDATE players SET points = points + $1, elo = $2, coins = coins + $3 WHERE user_id = $4`,
+        [delta, nextElo, coinGain, r.user_id]
+      );
+    }
+
+    gameState.isActive = false;
+    gameState.inputs = {};
+    io.emit('roundEnded', { autoFinished });
+    await broadcastState();
+  } catch (err) {
+    console.error('finalizeRound error:', err);
+  } finally {
+    isFinalizing = false;
+  }
+}
+
+async function checkAutoFinish() {
   const targetCount = Number(gameState.playerCount) || 0;
   const inputCount = Object.keys(gameState.inputs).length;
   if (gameState.isActive && targetCount >= 2 && inputCount >= targetCount) {
-    finalizeRound(true);
+    await finalizeRound(true);
   }
 }
 
@@ -435,7 +416,6 @@ const htmlContent = `<!DOCTYPE html>
     color: #6d727b;
     cursor: not-allowed;
   }
-
   .folder-tabs {
     display: flex;
     gap: 6px;
@@ -472,7 +452,6 @@ const htmlContent = `<!DOCTYPE html>
     position: relative;
     z-index: 2;
   }
-
   table { width: 100%; border-collapse: separate; border-spacing: 0 6px; margin-top: 4px; font-size: 0.92rem; }
   th { padding: 4px 8px; color: var(--muted); font-weight: normal; text-align: left; }
   th.num { text-align: right; }
@@ -485,11 +464,9 @@ const htmlContent = `<!DOCTYPE html>
   td:first-child { border-left: 1px solid var(--border); border-radius: 8px 0 0 8px; width: 38px; }
   td:last-child { border-right: 1px solid var(--border); border-radius: 0 8px 8px 0; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
-
   tr.frame-gold td { border-color: var(--gold); box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.35); }
   tr.frame-silver td { border-color: var(--silver); box-shadow: inset 0 0 0 1px rgba(203, 213, 225, 0.3); }
   tr.frame-bronze td { border-color: var(--bronze); box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.35); }
-
   .neg { color: #f87171; }
   .pos { color: #34d399; }
   .sub { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
@@ -548,11 +525,6 @@ const htmlContent = `<!DOCTYPE html>
             <div id="adminActiveWrap" class="hidden">
               <button class="success" onclick="finalizeGame()">点数を確定してラウンド終了</button>
               <button class="danger" onclick="cancelGame()">キャンセル</button>
-            </div>
-            <label for="adminPreregId">未ログインIDの事前登録（任意）</label>
-            <div class="row">
-              <input type="text" id="adminPreregId" placeholder="ユーザーID">
-              <button class="secondary" style="margin-top:0; width:auto; padding:0 16px;" onclick="preregisterPlayer()">登録</button>
             </div>
           </div>
           <div class="card">
@@ -744,9 +716,7 @@ const htmlContent = `<!DOCTYPE html>
       document.getElementById('playerRateRow').classList.toggle('hidden', isAdmin);
       document.getElementById('playerCoinsRow').classList.toggle('hidden', isAdmin);
 
-      if (!isAdmin) {
-        socket.emit('registerPlayer', userId);
-      }
+      if (!isAdmin) socket.emit('registerPlayer', userId);
       switchTab(currentTab);
       render();
     }
@@ -773,14 +743,6 @@ const htmlContent = `<!DOCTYPE html>
       const name = document.getElementById('displayNameInput').value.trim();
       if (!name) return alert('ユーザーネームを入力してください');
       socket.emit('updateDisplayName', { userId: currentUserId, displayName: name });
-    }
-
-    function preregisterPlayer() {
-      const input = document.getElementById('adminPreregId');
-      const userId = input.value.trim();
-      if (!userId || userId === 'admin') return;
-      socket.emit('registerPlayer', userId);
-      input.value = '';
     }
 
     function banUser(userId, displayName) {
@@ -1006,73 +968,94 @@ app.get('/', (req, res) => res.send(htmlContent));
 io.on('connection', socket => {
   broadcastState();
 
-  socket.on('registerPlayer', userId => {
-    ensurePlayerExists(userId, () => broadcastState());
+  socket.on('registerPlayer', async userId => {
+    try {
+      await ensurePlayerExists(userId);
+      await broadcastState();
+    } catch (err) {
+      console.error('registerPlayer error:', err);
+    }
   });
 
-  socket.on('updateDisplayName', ({ userId, displayName }) => {
+  socket.on('updateDisplayName', async ({ userId, displayName }) => {
     if (!userId || userId === 'admin' || !displayName) return;
-    getUniqueDisplayName(displayName, userId, (nameErr, uniqueName) => {
-      if (nameErr) return;
-      db.run(
-        `INSERT INTO players (user_id, display_name, points, elo, coins) VALUES (?, ?, 0, 1200, 0)
-         ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name`,
-        [userId, uniqueName],
-        () => broadcastState()
+    try {
+      const uniqueName = await getUniqueDisplayName(displayName, userId);
+      await pool.query(
+        `INSERT INTO players (user_id, display_name, points, elo, coins)
+         VALUES ($1, $2, 0, 1200, 0)
+         ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name`,
+        [userId, uniqueName]
       );
-    });
+      await broadcastState();
+    } catch (err) {
+      console.error('updateDisplayName error:', err);
+    }
   });
 
-  socket.on('banUser', userId => {
+  socket.on('banUser', async userId => {
     if (!userId || userId === 'admin') return;
-    db.run(`DELETE FROM players WHERE user_id = ?`, [userId], () => {
+    try {
+      await pool.query(`DELETE FROM players WHERE user_id = $1`, [userId]);
       delete gameState.inputs[userId];
       io.emit('userBanned', userId);
-      broadcastState();
-      checkAutoFinish();
-    });
+      await broadcastState();
+      await checkAutoFinish();
+    } catch (err) {
+      console.error('banUser error:', err);
+    }
   });
 
-  socket.on('startGame', ({ playerCount, fieldDice }) => {
+  socket.on('startGame', async ({ playerCount, fieldDice }) => {
     gameState.isActive = true;
     gameState.playerCount = Number(playerCount) || 2;
     gameState.fieldDice = Number(fieldDice) || 1;
     gameState.inputs = {};
-    broadcastState();
+    await broadcastState();
   });
 
-  socket.on('updateGameSettings', ({ playerCount, fieldDice }) => {
+  socket.on('updateGameSettings', async ({ playerCount, fieldDice }) => {
     if (!gameState.isActive) return;
     gameState.playerCount = Number(playerCount) || gameState.playerCount;
     gameState.fieldDice = Number(fieldDice) || gameState.fieldDice;
-    broadcastState();
-    checkAutoFinish();
+    await broadcastState();
+    await checkAutoFinish();
   });
 
-  socket.on('submitInput', ({ userId, tier, b, c }) => {
+  socket.on('submitInput', async ({ userId, tier, b, c }) => {
     if (!gameState.isActive || !userId) return;
-    gameState.inputs[userId] = {
-      tier,
-      b: tier === 'top' || tier === 'low' ? Number(b) : 0,
-      c: tier === 'top' || tier === 'low' ? Number(c) : 0
-    };
-    ensurePlayerExists(userId, () => {
-      broadcastState();
-      checkAutoFinish();
-    });
+    try {
+      gameState.inputs[userId] = {
+        tier,
+        b: tier === 'top' || tier === 'low' ? Number(b) : 0,
+        c: tier === 'top' || tier === 'low' ? Number(c) : 0
+      };
+      await ensurePlayerExists(userId);
+      await broadcastState();
+      await checkAutoFinish();
+    } catch (err) {
+      console.error('submitInput error:', err);
+    }
   });
 
-  socket.on('finalizeGame', () => {
-    finalizeRound(false);
+  socket.on('finalizeGame', async () => {
+    await finalizeRound(false);
   });
 
-  socket.on('cancelGame', () => {
+  socket.on('cancelGame', async () => {
     gameState.isActive = false;
     gameState.inputs = {};
-    broadcastState();
+    await broadcastState();
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+initDb()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+    });
+  })
+  .catch(err => {
+    console.error('Failed to initialize database:', err);
+    process.exit(1);
+  });
