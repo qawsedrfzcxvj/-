@@ -58,6 +58,32 @@ function getUniqueDisplayName(desiredName, excludeUserId, callback) {
   });
 }
 
+function ensurePlayerExists(userId, callback) {
+  if (!userId || userId === 'admin') return callback ? callback() : undefined;
+  db.get(`SELECT user_id FROM players WHERE user_id = ?`, [userId], (err, row) => {
+    if (err || row) return callback ? callback(err) : undefined;
+    getUniqueDisplayName('カードゲーマー', userId, (nameErr, uniqueName) => {
+      if (nameErr) return callback ? callback(nameErr) : undefined;
+      db.run(
+        `INSERT OR IGNORE INTO players (user_id, display_name, points, elo, coins) VALUES (?, ?, 0, 1200, 0)`,
+        [userId, uniqueName],
+        (insErr) => (callback ? callback(insErr) : undefined)
+      );
+    });
+  });
+}
+
+function ensurePlayersExist(userIds, callback) {
+  const targets = [...new Set(userIds.filter(id => id && id !== 'admin'))];
+  if (targets.length === 0) return callback();
+  let idx = 0;
+  const next = () => {
+    if (idx >= targets.length) return callback();
+    ensurePlayerExists(targets[idx++], () => next());
+  };
+  next();
+}
+
 function calculateDeltaMap() {
   const N = Number(gameState.playerCount) || 0;
   const fieldDice = Number(gameState.fieldDice) || 0;
@@ -212,32 +238,35 @@ function finalizeRound(autoFinished = false, callback) {
   }
   isFinalizing = true;
   const deltaMap = calculateDeltaMap();
+  const inputUserIds = Object.keys(deltaMap);
 
-  db.all(`SELECT user_id, points, elo, coins FROM players`, [], (err, rows) => {
-    if (err) {
-      isFinalizing = false;
-      if (callback) callback();
-      return;
-    }
-    const eloUpdates = computeMatchEloUpdates(rows || [], deltaMap);
-    const eloMap = new Map(eloUpdates.map(u => [u.user_id, u.elo]));
-
-    db.serialize(() => {
-      const stmt = db.prepare(`UPDATE players SET points = points + ?, elo = ?, coins = coins + ? WHERE user_id = ?`);
-      for (const r of rows || []) {
-        const participated = Object.prototype.hasOwnProperty.call(deltaMap, r.user_id);
-        const delta = participated ? (Number(deltaMap[r.user_id]) || 0) : 0;
-        const coinGain = participated ? (delta > 0 ? delta + 500 : 500) : 0;
-        const nextElo = eloMap.has(r.user_id) ? eloMap.get(r.user_id) : r.elo;
-        stmt.run(delta, nextElo, coinGain, r.user_id);
-      }
-      stmt.finalize(() => {
-        gameState.isActive = false;
-        gameState.inputs = {};
+  ensurePlayersExist(inputUserIds, () => {
+    db.all(`SELECT user_id, points, elo, coins FROM players`, [], (err, rows) => {
+      if (err) {
         isFinalizing = false;
-        io.emit('roundEnded', { autoFinished });
-        broadcastState();
         if (callback) callback();
+        return;
+      }
+      const eloUpdates = computeMatchEloUpdates(rows || [], deltaMap);
+      const eloMap = new Map(eloUpdates.map(u => [u.user_id, u.elo]));
+
+      db.serialize(() => {
+        const stmt = db.prepare(`UPDATE players SET points = points + ?, elo = ?, coins = coins + ? WHERE user_id = ?`);
+        for (const r of rows || []) {
+          const participated = Object.prototype.hasOwnProperty.call(deltaMap, r.user_id);
+          const delta = participated ? (Number(deltaMap[r.user_id]) || 0) : 0;
+          const coinGain = participated ? (delta > 0 ? delta + 500 : 500) : 0;
+          const nextElo = eloMap.has(r.user_id) ? eloMap.get(r.user_id) : r.elo;
+          stmt.run(delta, nextElo, coinGain, r.user_id);
+        }
+        stmt.finalize(() => {
+          gameState.isActive = false;
+          gameState.inputs = {};
+          isFinalizing = false;
+          io.emit('roundEnded', { autoFinished });
+          broadcastState();
+          if (callback) callback();
+        });
       });
     });
   });
@@ -512,6 +541,11 @@ const htmlContent = `<!DOCTYPE html>
               <button class="success" onclick="finalizeGame()">点数を確定してラウンド終了</button>
               <button class="danger" onclick="cancelGame()">キャンセル</button>
             </div>
+            <label for="adminPreregId">未ログインIDの事前登録（任意）</label>
+            <div class="row">
+              <input type="text" id="adminPreregId" placeholder="ユーザーID">
+              <button class="secondary" style="margin-top:0; width:auto; padding:0 16px;" onclick="preregisterPlayer()">登録</button>
+            </div>
           </div>
           <div class="card">
             <h2>現在の入力状況</h2>
@@ -733,6 +767,14 @@ const htmlContent = `<!DOCTYPE html>
       const name = document.getElementById('displayNameInput').value.trim();
       if (!name) return alert('ユーザーネームを入力してください');
       socket.emit('updateDisplayName', { userId: currentUserId, displayName: name });
+    }
+
+    function preregisterPlayer() {
+      const input = document.getElementById('adminPreregId');
+      const userId = input.value.trim();
+      if (!userId || userId === 'admin') return;
+      socket.emit('registerPlayer', userId);
+      input.value = '';
     }
 
     function banUser(userId, displayName) {
@@ -959,18 +1001,7 @@ io.on('connection', socket => {
   broadcastState();
 
   socket.on('registerPlayer', userId => {
-    if (!userId || userId === 'admin') return;
-    db.get(`SELECT user_id FROM players WHERE user_id = ?`, [userId], (err, row) => {
-      if (err || row) return broadcastState();
-      getUniqueDisplayName('カードゲーマー', userId, (nameErr, uniqueName) => {
-        if (nameErr) return;
-        db.run(
-          `INSERT OR IGNORE INTO players (user_id, display_name, points, elo, coins) VALUES (?, ?, 0, 1200, 0)`,
-          [userId, uniqueName],
-          () => broadcastState()
-        );
-      });
-    });
+    ensurePlayerExists(userId, () => broadcastState());
   });
 
   socket.on('updateDisplayName', ({ userId, displayName }) => {
@@ -1019,8 +1050,10 @@ io.on('connection', socket => {
       b: tier === 'top' || tier === 'low' ? Number(b) : 0,
       c: tier === 'top' || tier === 'low' ? Number(c) : 0
     };
-    broadcastState();
-    checkAutoFinish();
+    ensurePlayerExists(userId, () => {
+      broadcastState();
+      checkAutoFinish();
+    });
   });
 
   socket.on('finalizeGame', () => {
