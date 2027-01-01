@@ -1,5 +1,6 @@
 const express = require('express');
 const http = require('http');
+const path = require('path');
 const { Server } = require('socket.io');
 const sqlite3 = require('sqlite3').verbose();
 
@@ -8,10 +9,18 @@ const server = http.createServer(app);
 const io = new Server(server);
 
 const PORT = process.env.PORT || 3000;
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'game.db');
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const EPOCH_MS = Date.UTC(2027, 0, 1, 0, 0, 0);
 
-const db = new sqlite3.Database('./game.db');
+const db = new sqlite3.Database(DB_PATH, (err) => {
+  if (err) {
+    console.error('SQLite open error:', err);
+  } else {
+    console.log('SQLite connected:', DB_PATH);
+  }
+});
+
 db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS players (
     user_id TEXT PRIMARY KEY,
@@ -519,7 +528,6 @@ const htmlContent = `<!DOCTYPE html>
     </div>
 
     <div id="mainView" class="hidden">
-      <!-- 1. ゲーム -->
       <div id="tabGame">
         <div id="adminGameSection" class="hidden">
           <div class="card">
@@ -585,7 +593,6 @@ const htmlContent = `<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- 2. アカウント -->
       <div id="tabAccount" class="hidden">
         <div class="card">
           <h2>アカウント</h2>
@@ -603,7 +610,6 @@ const htmlContent = `<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- 3. ランキング -->
       <div id="tabRanking" class="hidden">
         <div class="folder-tabs">
           <button type="button" id="folderSeason" class="folder-tab active" onclick="setRankingMode(false)">シーズンランキング</button>
